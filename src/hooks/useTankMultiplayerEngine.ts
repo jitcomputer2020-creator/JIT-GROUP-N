@@ -15,6 +15,7 @@ import {
   pushTankLivePlayerState,
   pushTankLiveWorldState,
   subscribeToTankBattleRoom,
+  subscribeToTankLivePlayers,
   subscribeToTankLiveRoom,
 } from '../lib/firebase';
 import {
@@ -135,6 +136,7 @@ export class TankMultiplayerEngine {
   private callbacks: TankEngineCallbacks = {};
 
   private unsubLiveRoom: (() => void) | null = null;
+  private unsubLivePlayers: (() => void) | null = null;
   private unsubRoomMeta: (() => void) | null = null;
   private unsubDataChannel: (() => void) | null = null;
   private broadcastTimerId: number | null = null;
@@ -181,6 +183,20 @@ export class TankMultiplayerEngine {
       this.applyFirestoreSnapshot(data);
     });
 
+    this.unsubLivePlayers = subscribeToTankLivePlayers(roomCode, (playersList) => {
+      let updatedAny = false;
+      playersList.forEach((p) => {
+        if (p.roundStartId && this.roundStartId && p.roundStartId !== this.roundStartId) {
+          return;
+        }
+        this.mergeRemotePlayer(p);
+        updatedAny = true;
+      });
+      if (updatedAny) {
+        this.emitSyncStats();
+      }
+    });
+
     this.unsubRoomMeta = subscribeToTankBattleRoom(roomCode, ({ tankBattle, players }) => {
       if (Array.isArray(players) && players.length > 0) {
         this.expectedPlayersCount = Math.max(2, players.length);
@@ -218,10 +234,10 @@ export class TankMultiplayerEngine {
       });
     }
 
-    // Symmetric 20 FPS (every 50ms) state broadcast for BOTH Host (P1) and Guest (P2)
+    // Symmetric 60ms state broadcast for BOTH Host (P1) and Guest (P2)
     this.broadcastTimerId = window.setInterval(() => {
       this.broadcastLocalPlayerTick();
-    }, 50);
+    }, 60);
 
     // Emit Live Sync diagnostics every 250ms
     this.statsTimerId = window.setInterval(() => {
@@ -233,6 +249,10 @@ export class TankMultiplayerEngine {
     if (this.unsubLiveRoom) {
       this.unsubLiveRoom();
       this.unsubLiveRoom = null;
+    }
+    if (this.unsubLivePlayers) {
+      this.unsubLivePlayers();
+      this.unsubLivePlayers = null;
     }
     if (this.unsubRoomMeta) {
       this.unsubRoomMeta();
@@ -260,6 +280,7 @@ export class TankMultiplayerEngine {
     this.brokenTiles = {};
     this.claimedPowerUps = {};
     this.botHits = {};
+    this.powerUps = [];
     this.flagUnlocked = false;
     this.finished = false;
     this.winnerId = null;
@@ -273,6 +294,7 @@ export class TankMultiplayerEngine {
         delete this.playersByKey[k];
       }
     });
+    this.emitSyncStats();
   }
 
   public setLocalPlayerState(state: Omit<TankPlayerLiveEntry, 'renderX' | 'renderY' | 'renderAngle' | 'targetX' | 'targetY' | 'targetAngle'>): void {
@@ -320,6 +342,7 @@ export class TankMultiplayerEngine {
       shieldUntil: local.shieldUntil || 0,
       rapidUntil: local.rapidUntil || 0,
       speedUntil: local.speedUntil || 0,
+      roundStartId: this.roundStartId,
       updatedAt: now,
     };
 
@@ -517,6 +540,7 @@ export class TankMultiplayerEngine {
     if (!slice || typeof slice !== 'object' || !this.isMultiplayer) return;
     if (slice.players && typeof slice.players === 'object') {
       Object.values(slice.players).forEach((p: any) => this.mergeRemotePlayer(p));
+      this.emitSyncStats();
     }
     if (slice.bullets && typeof slice.bullets === 'object') {
       Object.values(slice.bullets).forEach((s) => {
@@ -534,7 +558,10 @@ export class TankMultiplayerEngine {
 
     switch (msg.type) {
       case 'PLAYER_STATE':
-        if (msg.player) this.mergeRemotePlayer(msg.player);
+        if (msg.player) {
+          this.mergeRemotePlayer(msg.player);
+          this.emitSyncStats();
+        }
         break;
       case 'BOTS_STATE':
         this.mergeBotsPayload(msg.bots, Number(msg.updatedAt || Date.now()));
@@ -617,9 +644,14 @@ export class TankMultiplayerEngine {
     if (data.players && typeof data.players === 'object') {
       Object.entries(data.players).forEach(([key, p]) => {
         if (p && typeof p === 'object') {
-          this.mergeRemotePlayer({ ...(p as Record<string, any>), playerKey: (p as any).playerKey || key });
+          const pObj = p as Record<string, any>;
+          if (pObj.roundStartId && this.roundStartId && pObj.roundStartId !== this.roundStartId) {
+            return;
+          }
+          this.mergeRemotePlayer({ ...pObj, playerKey: pObj.playerKey || key });
         }
       });
+      this.emitSyncStats();
     }
 
     if (data.bots && typeof data.bots === 'object') {

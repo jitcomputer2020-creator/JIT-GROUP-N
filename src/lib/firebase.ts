@@ -266,6 +266,21 @@ export function buildTankSessionPlayerKey(
   return sanitized || 'player';
 }
 
+export function getOrCreateTankTabSessionId(): string {
+  if (typeof window === 'undefined') return 'tabsrv';
+  try {
+    const existing = window.sessionStorage.getItem('jit_tank_tab_session_id');
+    if (existing && /^[A-Za-z0-9_-]{4,24}$/.test(existing)) {
+      return existing;
+    }
+    const generated = `t${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+    window.sessionStorage.setItem('jit_tank_tab_session_id', generated);
+    return generated;
+  } catch {
+    return `t${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+  }
+}
+
 function isCloudTimestampExpired(ts: unknown, fallbackIso?: string): boolean {
   if (ts && typeof (ts as Timestamp).toMillis === 'function') {
     const ms = (ts as Timestamp).toMillis();
@@ -4485,10 +4500,7 @@ export function buildInitialTankMatchState(
     bricks: {},
     broken: {},
     destroyedBricks: {},
-    powerUps: [
-      { id: `pu_${nowMs}_1`, type: 'shield' as const, x: 480, y: 740 },
-      { id: `pu_${nowMs}_2`, type: 'rapid' as const, x: 1120, y: 740 },
-    ],
+    powerUps: [],
     claimedPowerUps: {},
     botHits: {},
     flagUnlocked: false,
@@ -5078,21 +5090,56 @@ export async function pushTankLivePlayerState(
   );
   try {
     await setDoc(
-      doc(db, COL.tankLiveRooms, cleanRoomId),
-      {
-        roomId: cleanRoomId,
-        players: {
-          [safeKey]: safePlayer,
-        },
-        updatedAt: nowMs,
-      },
+      doc(db, COL.tankLiveRooms, cleanRoomId, 'players', safeKey),
+      safePlayer,
       { merge: true }
     );
   } catch (err: any) {
-    if (err?.code !== 'permission-denied') {
-      console.warn('pushTankLivePlayerState notice:', err);
+    // Graceful fallback to room document map if subcollection rule is not yet deployed remotely
+    if (err?.code === 'permission-denied') {
+      try {
+        await setDoc(
+          doc(db, COL.tankLiveRooms, cleanRoomId),
+          {
+            roomId: cleanRoomId,
+            players: { [safeKey]: safePlayer },
+            updatedAt: nowMs,
+          },
+          { merge: true }
+        );
+      } catch {
+        // non-fatal
+      }
+      return;
     }
+    console.warn('pushTankLivePlayerState notice:', err);
   }
+}
+
+export function subscribeToTankLivePlayers(
+  roomId: string,
+  onPlayers: (players: Record<string, any>[]) => void
+): Unsubscribe {
+  const cleanRoomId = normalizeRoomId(String(roomId || ''));
+  if (!cleanRoomId) return () => {};
+  return onSnapshot(
+    collection(db, COL.tankLiveRooms, cleanRoomId, 'players'),
+    (snap) => {
+      const list: Record<string, any>[] = [];
+      snap.forEach((d) => {
+        const data = d.data();
+        if (data && typeof data === 'object') {
+          list.push({ ...(data as Record<string, any>), playerKey: (data as any).playerKey || d.id });
+        }
+      });
+      onPlayers(list);
+    },
+    (err) => {
+      if ((err as any)?.code !== 'permission-denied') {
+        console.warn('subscribeToTankLivePlayers notice:', err);
+      }
+    }
+  );
 }
 
 export async function pushTankLiveWorldState(
@@ -5136,10 +5183,7 @@ export async function resetTankLiveRoomState(
       players: {},
       bots: bots || buildDefaultTankBotsMap(countdownStartedAt),
       botShots: [],
-      powerUps: [
-        { id: `pu_${countdownStartedAt}_1`, type: 'shield', x: 480, y: 740 },
-        { id: `pu_${countdownStartedAt}_2`, type: 'rapid', x: 1120, y: 740 },
-      ],
+      powerUps: [],
       destroyedBricks: {},
       claimedPowerUps: {},
       botHits: {},

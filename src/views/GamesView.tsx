@@ -856,10 +856,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
       bricks: {},
       broken: {},
       destroyedBricks: {},
-      powerUps: [
-        { id: `pu_${nowMs}_1`, type: 'shield', x: 480, y: 740 },
-        { id: `pu_${nowMs}_2`, type: 'rapid', x: 1120, y: 740 },
-      ],
+      powerUps: [],
       claimedPowerUps: {},
       botHits: {},
       flagUnlocked: false,

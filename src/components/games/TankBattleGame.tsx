@@ -20,6 +20,7 @@ import {
 import {
   buildDefaultTankBotsMap,
   buildTankSessionPlayerKey,
+  getOrCreateTankTabSessionId,
   isSameUserId,
 } from '../../lib/firebase';
 import {
@@ -33,7 +34,6 @@ import {
   Shield,
   Zap,
   Flame,
-  Wrench,
   RotateCcw,
   Trophy,
   Flag,
@@ -176,9 +176,7 @@ const POWERUP_SPAWN_POINTS: Array<{ x: number; y: number }> = [
   { x: 260, y: 420 },
   { x: 1340, y: 420 },
   { x: 800, y: 460 },
-  { x: 480, y: 740 },
   { x: 1120, y: 740 },
-  { x: 800, y: 920 },
 ];
 
 function clamp(v: number, min: number, max: number): number {
@@ -213,7 +211,9 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
   onMatchFinish,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const minimapRef = useRef<HTMLCanvasElement | null>(null);
   const joyWrapRef = useRef<HTMLDivElement | null>(null);
+  const viewportRef = useRef<{ w: number; h: number }>({ w: 800, h: 460 });
 
   const isMultiplayer = Boolean(currentRoom && gameMode !== 'ai');
   const isBotFilledRandom = Boolean(currentRoom?.isBotMatch);
@@ -222,9 +222,13 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
     !currentRoom ||
     isSameUserId(currentRoom.hostId || currentRoom.players[0]?.id, activePlayerId);
 
+  const tabSessionId = useMemo(() => getOrCreateTankTabSessionId(), []);
   const myPlayerKey = useMemo(
-    () => buildTankSessionPlayerKey(activePlayerId, activePlayerPhone),
-    [activePlayerId, activePlayerPhone]
+    () =>
+      buildTankSessionPlayerKey(
+        `${activePlayerId || activePlayerPhone || 'player'}_${tabSessionId}`
+      ),
+    [activePlayerId, activePlayerPhone, tabSessionId]
   );
 
   // HUD State (~10Hz)
@@ -568,10 +572,7 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
           updatedAt: nowMs,
         };
       }
-      engine.powerUps = [
-        { id: `pu_${nowMs}_1`, type: 'shield', x: 480, y: 740 },
-        { id: `pu_${nowMs}_2`, type: 'rapid', x: 1120, y: 740 },
-      ];
+      engine.powerUps = [];
     } else {
       if (botRandom) {
         engine.botsByKey['ai_ally_1'] = {
@@ -637,17 +638,14 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
           updatedAt: nowMs,
         };
       });
-      engine.powerUps = Array.isArray(roomTankState?.powerUps)
-        ? roomTankState.powerUps
-        : [
-            { id: `pu_${nowMs}_1`, type: 'shield', x: 480, y: 740 },
-            { id: `pu_${nowMs}_2`, type: 'rapid', x: 1120, y: 740 },
-          ];
+      engine.powerUps = [];
     }
 
+    const initViewW = viewportRef.current.w || 800;
+    const initViewH = viewportRef.current.h || 460;
     cameraRef.current = {
-      x: clamp(spawnX - 400, 0, ARENA_W - 800),
-      y: clamp(spawnY - 260, 0, ARENA_H - 520),
+      x: clamp(spawnX - initViewW / 2, 0, Math.max(0, ARENA_W - initViewW)),
+      y: clamp(spawnY - initViewH / 2, 0, Math.max(0, ARENA_H - initViewH)),
     };
 
     // Blur any previously focused button so WASD & Space work immediately without clicking canvas
@@ -1073,10 +1071,10 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
           }
         }
 
-        // Spawn Power-Ups periodically
-        if (now - lastPowerUpSpawnAtRef.current > 9000 && engine.powerUps.length < 4) {
+        // Spawn Power-Ups periodically (shield / rapid / speed only)
+        if (now - lastPowerUpSpawnAtRef.current > 9000 && engine.powerUps.length < 3) {
           lastPowerUpSpawnAtRef.current = now;
-          const types: TankPowerUpType[] = ['shield', 'rapid', 'speed', 'repair'];
+          const types: TankPowerUpType[] = ['shield', 'rapid', 'speed'];
           const spot =
             POWERUP_SPAWN_POINTS[Math.floor(Math.random() * POWERUP_SPAWN_POINTS.length)];
           const occupied = engine.powerUps.some(
@@ -1330,7 +1328,7 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
         }
       }
 
-      // 8. Smooth Camera Follow (800x520 viewport over 1600x1200 arena)
+      // 8. Smooth Camera Follow dynamically fitted to viewport over 1600x1200 arena
       let camFocusX = myTank.x;
       let camFocusY = myTank.y;
       if (!myTank.isAlive) {
@@ -1342,8 +1340,10 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
           camFocusY = aliveTeammate.renderY;
         }
       }
-      const targetCamX = clamp(camFocusX - 400, 0, ARENA_W - 800);
-      const targetCamY = clamp(camFocusY - 260, 0, ARENA_H - 520);
+      const camViewW = viewportRef.current.w || 800;
+      const camViewH = viewportRef.current.h || 460;
+      const targetCamX = clamp(camFocusX - camViewW / 2, 0, Math.max(0, ARENA_W - camViewW));
+      const targetCamY = clamp(camFocusY - camViewH / 2, 0, Math.max(0, ARENA_H - camViewH));
       cameraRef.current.x += (targetCamX - cameraRef.current.x) * Math.min(1, dt * 8);
       cameraRef.current.y += (targetCamY - cameraRef.current.y) * Math.min(1, dt * 8);
 
@@ -1499,12 +1499,15 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
 
-      const viewW = 800;
-      const viewH = 520;
+      const viewW = Math.max(320, Math.round(canvas.clientWidth || 800));
+      const viewH = Math.max(320, Math.round(canvas.clientHeight || 460));
+      viewportRef.current = { w: viewW, h: viewH };
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      if (canvas.width !== viewW * dpr || canvas.height !== viewH * dpr) {
-        canvas.width = viewW * dpr;
-        canvas.height = viewH * dpr;
+      const targetPixelW = Math.round(viewW * dpr);
+      const targetPixelH = Math.round(viewH * dpr);
+      if (canvas.width !== targetPixelW || canvas.height !== targetPixelH) {
+        canvas.width = targetPixelW;
+        canvas.height = targetPixelH;
       }
 
       const now = Date.now();
@@ -1793,63 +1796,69 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
       ctx.globalAlpha = 1;
 
       ctx.restore(); // end camera translate
+      ctx.restore(); // end dpr scale
 
-      // Tactical Minimap (top-right inside viewport)
-      const mmW = 136;
-      const mmH = 102;
-      const mmX = viewW - mmW - 10;
-      const mmY = 10;
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.84)';
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.45)';
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.roundRect(mmX, mmY, mmW, mmH, 8);
-      ctx.fill();
-      ctx.stroke();
+      // Dedicated Top-Right Tactical Minimap Overlay (zero brick bleed-through)
+      const mmCanvas = minimapRef.current;
+      if (mmCanvas) {
+        const mmCtx = mmCanvas.getContext('2d');
+        if (mmCtx) {
+          const mmW = mmCanvas.width;
+          const mmH = mmCanvas.height;
+          mmCtx.clearRect(0, 0, mmW, mmH);
 
-      const sx = mmW / ARENA_W;
-      const sy = mmH / ARENA_H;
-      ctx.fillStyle = 'rgba(14, 165, 233, 0.55)';
-      ctx.fillRect(mmX, mmY + 14 * TILE * sy, mmW, 2 * TILE * sy);
+          const sx = mmW / ARENA_W;
+          const sy = mmH / ARENA_H;
 
-      // Flag on Minimap
-      ctx.fillStyle = engine.flagUnlocked ? '#10B981' : '#EF4444';
-      ctx.beginPath();
-      ctx.arc(mmX + FLAG_POS.x * sx, mmY + FLAG_POS.y * sy, 4, 0, Math.PI * 2);
-      ctx.fill();
+          // River strip
+          mmCtx.fillStyle = 'rgba(14, 165, 233, 0.48)';
+          mmCtx.fillRect(0, 14 * TILE * sy, mmW, 2 * TILE * sy);
 
-      // All alive Bots on Minimap
-      botsList.forEach((bot) => {
-        if (!bot.isAlive || isTileBush(bot.renderX, bot.renderY)) return;
-        ctx.fillStyle = bot.team === 'south' ? '#34D399' : '#F87171';
-        ctx.beginPath();
-        ctx.arc(mmX + bot.renderX * sx, mmY + bot.renderY * sy, 2.8, 0, Math.PI * 2);
-        ctx.fill();
-      });
+          // South Base pad indicator
+          mmCtx.fillStyle = 'rgba(59, 130, 246, 0.25)';
+          mmCtx.fillRect(680 * sx, 1030 * sy, 240 * sx, 120 * sy);
 
-      // EVERY active player in playersByKey.current on Minimap
-      let mmRemoteIdx = 0;
-      activePlayersList.forEach((p) => {
-        const isSelf = p.playerKey === pKey;
-        const dotX = isSelf ? p.x : p.renderX;
-        const dotY = isSelf ? p.y : p.renderY;
-        if (isSelf) {
-          ctx.fillStyle = '#06B6D4';
-        } else {
-          ctx.fillStyle =
-            p.color && p.color !== '#06B6D4'
-              ? p.color
-              : mmRemoteIdx % 2 === 0
-              ? '#10B981'
-              : '#F59E0B';
-          mmRemoteIdx += 1;
+          // North Flag dot
+          mmCtx.fillStyle = engine.flagUnlocked ? '#10B981' : '#EF4444';
+          mmCtx.beginPath();
+          mmCtx.arc(FLAG_POS.x * sx, FLAG_POS.y * sy, 4.2, 0, Math.PI * 2);
+          mmCtx.fill();
+
+          // All 4 alive patrolling AI Enemy dots + Ally bot dot
+          botsList.forEach((bot) => {
+            if (!bot.isAlive) return;
+            mmCtx.fillStyle = bot.team === 'south' ? '#34D399' : '#F87171';
+            mmCtx.beginPath();
+            mmCtx.arc(bot.renderX * sx, bot.renderY * sy, 3.1, 0, Math.PI * 2);
+            mmCtx.fill();
+          });
+
+          // Both P1 & P2 Player Dots (Cyan for self, Emerald/Gold for friend)
+          let mmRemoteIdx = 0;
+          activePlayersList.forEach((p) => {
+            const isSelf = p.playerKey === pKey;
+            const dotX = isSelf ? p.x : p.renderX;
+            const dotY = isSelf ? p.y : p.renderY;
+            let dotColor = '#06B6D4';
+            if (!isSelf) {
+              dotColor =
+                p.color && p.color !== '#06B6D4'
+                  ? p.color
+                  : mmRemoteIdx % 2 === 0
+                  ? '#10B981'
+                  : '#F59E0B';
+              mmRemoteIdx += 1;
+            }
+            mmCtx.fillStyle = dotColor;
+            mmCtx.beginPath();
+            mmCtx.arc(dotX * sx, dotY * sy, isSelf ? 4.2 : 3.8, 0, Math.PI * 2);
+            mmCtx.fill();
+            mmCtx.strokeStyle = '#FFFFFF';
+            mmCtx.lineWidth = 1;
+            mmCtx.stroke();
+          });
         }
-        ctx.beginPath();
-        ctx.arc(mmX + dotX * sx, mmY + dotY * sy, isSelf ? 3.8 : 3.4, 0, Math.PI * 2);
-        ctx.fill();
-      });
-
-      ctx.restore();
+      }
     };
 
     const tick = (ts: number) => {
@@ -1918,10 +1927,10 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
   return (
     <div
       onContextMenu={(e) => e.preventDefault()}
-      className="w-full max-w-4xl mx-auto space-y-3 select-none touch-none overscroll-none"
+      className="w-full max-w-4xl mx-auto space-y-2 select-none touch-none overscroll-none"
     >
       {/* Top Tactical HUD Strip */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 rounded-2xl bg-slate-900 text-white border border-slate-700/80 shadow-sm">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-2xl bg-slate-900 text-white border border-slate-700/80 shadow-sm">
         <div className="flex flex-wrap items-center gap-3">
           {/* HP Meter */}
           <div className="flex items-center gap-2">
@@ -2028,11 +2037,17 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
       </div>
 
       {/* Main 1600x1200 Camera-Following Canvas Viewport */}
-      <div className="relative w-full rounded-3xl overflow-hidden border-2 border-slate-800 bg-slate-950 shadow-2xl touch-none select-none">
+      <div className="relative w-full h-[440px] md:h-[480px] rounded-3xl overflow-hidden border-2 border-slate-800 bg-slate-950 shadow-2xl touch-none select-none">
         <canvas
           ref={canvasRef}
           onClick={() => fireLocalShot()}
-          className="w-full h-auto block aspect-[800/520] cursor-crosshair touch-none select-none"
+          className="w-full h-full block cursor-crosshair touch-none select-none"
+        />
+        <canvas
+          ref={minimapRef}
+          width={144}
+          height={108}
+          className="pointer-events-none absolute top-2.5 right-2.5 w-[144px] h-[108px] bg-slate-950/85 backdrop-blur-sm border border-cyan-500/40 rounded-lg shadow-lg"
         />
 
         {/* Countdown Overlay */}
@@ -2101,7 +2116,7 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
       </div>
 
       {/* Virtual Joystick + Fire Control Bar */}
-      <div className="flex items-center justify-between gap-4 px-3 py-3 rounded-2xl bg-slate-900/95 border border-slate-800 text-white">
+      <div className="flex items-center justify-between gap-4 px-3 py-2.5 rounded-2xl bg-slate-900/95 border border-slate-800 text-white">
         <div className="flex items-center gap-3">
           <div
             ref={joyWrapRef}
@@ -2122,12 +2137,12 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
               }
             }}
             onPointerCancel={resetJoystick}
-            className="relative w-24 h-24 rounded-full bg-slate-800 border-2 border-slate-600 flex items-center justify-center touch-none select-none cursor-grab active:cursor-grabbing shrink-0"
+            className="relative w-20 h-20 rounded-full bg-slate-800 border-2 border-slate-600 flex items-center justify-center touch-none select-none cursor-grab active:cursor-grabbing shrink-0"
             aria-label="Move Tank Joystick"
           >
-            <div className="w-12 h-12 rounded-full border border-slate-700/80 pointer-events-none" />
+            <div className="w-10 h-10 rounded-full border border-slate-700/80 pointer-events-none" />
             <div
-              className={`absolute w-10 h-10 rounded-full shadow-md pointer-events-none transition-transform duration-75 ${
+              className={`absolute w-8 h-8 rounded-full shadow-md pointer-events-none transition-transform duration-75 ${
                 joyKnob.active ? 'bg-sky-400' : 'bg-slate-400'
               }`}
               style={{
@@ -2162,9 +2177,6 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
               <span className="inline-flex items-center gap-0.5 text-emerald-300">
                 <Zap className="w-3 h-3" /> Speed
               </span>
-              <span className="inline-flex items-center gap-0.5 text-rose-300">
-                <Wrench className="w-3 h-3" /> Repair
-              </span>
             </p>
           </div>
         </div>
@@ -2195,7 +2207,7 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
             fireHeldRef.current = false;
           }}
           disabled={!hudState.alive || hudState.finished || isWaitingSpectator}
-          className="px-6 py-4 min-w-[116px] min-h-[64px] rounded-2xl bg-gradient-to-br from-rose-500 to-orange-600 hover:from-rose-400 hover:to-orange-500 active:scale-95 disabled:opacity-40 text-white font-black text-sm shadow-lg shadow-rose-900/40 flex items-center justify-center gap-2 touch-none select-none shrink-0"
+          className="px-6 py-3 min-w-[112px] min-h-[54px] rounded-2xl bg-gradient-to-br from-rose-500 to-orange-600 hover:from-rose-400 hover:to-orange-500 active:scale-95 disabled:opacity-40 text-white font-black text-sm shadow-lg shadow-rose-900/40 flex items-center justify-center gap-2 touch-none select-none shrink-0"
         >
           <Crosshair className="w-5 h-5" />
           <span>FIRE</span>
