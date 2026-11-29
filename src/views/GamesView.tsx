@@ -868,7 +868,12 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
     if (sync && currentRoomRef.current) {
       const room = currentRoomRef.current;
       multiplayerSocket.rematchGame(room.roomCode, freshTank);
-      rematchFirestoreGameRoom(room.roomCode, freshTank, room.players[0]?.id || room.hostId).catch(() => {});
+      rematchFirestoreGameRoom(
+        room.roomCode,
+        freshTank,
+        room.players[0]?.id || room.hostId,
+        room.players
+      ).catch(() => {});
     }
   }, []);
 
@@ -1110,10 +1115,11 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
               botHits: incoming.botHits || {},
             };
           }
-          const incomingBotsCount =
-            incoming.bots && typeof incoming.bots === 'object'
-              ? Object.keys(incoming.bots).length
-              : 0;
+          const incomingBotsCount = Array.isArray(incoming.bots)
+            ? incoming.bots.length
+            : incoming.bots && typeof incoming.bots === 'object'
+            ? Object.keys(incoming.bots).length
+            : 0;
           return {
             ...(prev || {}),
             ...incoming,
@@ -1352,7 +1358,9 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
                 (room.gameId === 'tank_battle' &&
                   ((syncedBoardState.players && Object.keys(syncedBoardState.players).length > 0) ||
                     (syncedBoardState.tanks && Object.keys(syncedBoardState.tanks).length > 0) ||
-                    (syncedBoardState.bots && Object.keys(syncedBoardState.bots).length > 0))) ||
+                    (Array.isArray(syncedBoardState.bots)
+                      ? syncedBoardState.bots.length > 0
+                      : syncedBoardState.bots && Object.keys(syncedBoardState.bots).length > 0))) ||
                 (room.gameId !== 'carrom' &&
                   room.gameId !== 'tank_battle' &&
                   Object.keys(syncedBoardState).some((k) => !k.startsWith('_'))))

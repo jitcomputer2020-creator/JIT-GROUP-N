@@ -249,6 +249,11 @@ export function isSameUserId(
   return Boolean(na && nb && na === nb);
 }
 
+export function normalizeTankPlayerKey(id: string | undefined | null): string {
+  const comparable = normalizeComparableUserId(id) || String(id || 'player');
+  return comparable.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 48);
+}
+
 function isCloudTimestampExpired(ts: unknown, fallbackIso?: string): boolean {
   if (ts && typeof (ts as Timestamp).toMillis === 'function') {
     const ms = (ts as Timestamp).toMillis();
@@ -2810,6 +2815,15 @@ export async function joinFirestoreGameRoom(
         ? buildUnifiedBoardAndMoveFields(nextGameState, 'GAME_START', player.id)
         : null;
 
+      const initialTankMatch =
+        parsed.gameId === 'tank_battle' && !parsed.tankMatch?.countdownStartedAt
+          ? buildInitialTankMatchState(
+              String(nextGameState._startId || startId),
+              Date.now(),
+              nextPlayers
+            )
+          : parsed.tankMatch || null;
+
       tx.update(roomRef, {
         roomId: parsed.roomCode,
         gameType: parsed.gameId,
@@ -2835,13 +2849,8 @@ export async function joinFirestoreGameRoom(
           ? {
               gameStateJson: JSON.stringify(nextGameState),
               ...unifiedStartFields,
-              ...(parsed.gameId === 'tank_battle' && !parsed.tankMatch?.countdownStartedAt
-                ? {
-                    tankMatch: buildInitialTankMatchState(
-                      String(nextGameState._startId || startId),
-                      Date.now()
-                    ),
-                  }
+              ...(parsed.gameId === 'tank_battle' && initialTankMatch
+                ? { tankMatch: initialTankMatch }
                 : {}),
               moveAction: 'GAME_START',
               currentTurn: firstTurnId,
@@ -2873,6 +2882,7 @@ export async function joinFirestoreGameRoom(
         isDraw: false,
         status: nextStatus,
         players: nextPlayers,
+        ...(parsed.gameId === 'tank_battle' ? { tankMatch: initialTankMatch } : {}),
         ...(isStarting && unifiedStartFields
           ? {
               boardState: nextGameState,
@@ -3563,6 +3573,11 @@ export async function tryAtomicallyJoinWaitingRoom(
     };
     const initialScores = { [joinedPlayer1Id]: 0, [joinedPlayer2Id]: 0 };
 
+    const initialTankMatch =
+      gameId === 'tank_battle'
+        ? buildInitialTankMatchState(startId, Date.now(), nextPlayers)
+        : null;
+
     tx.update(roomRef, {
       roomId: cleanCode,
       gameType: gameId,
@@ -3587,9 +3602,7 @@ export async function tryAtomicallyJoinWaitingRoom(
       status: nextStatus,
       gameStateJson: JSON.stringify(nextGameState),
       ...unifiedJoin,
-      ...(gameId === 'tank_battle'
-        ? { tankMatch: buildInitialTankMatchState(startId, Date.now()) }
-        : {}),
+      ...(initialTankMatch ? { tankMatch: initialTankMatch } : {}),
       moveAction: 'GAME_START',
       currentTurn: joinedPlayer1Id,
       currentTurnUserId: joinedPlayer1Id,
@@ -3631,6 +3644,7 @@ export async function tryAtomicallyJoinWaitingRoom(
       players: nextPlayers,
       boardState: nextGameState,
       gameState: nextGameState,
+      ...(initialTankMatch ? { tankMatch: initialTankMatch } : {}),
       diceRoll: unifiedJoin.diceRoll,
       lastMove: unifiedJoin.lastMove,
       currentTurn: joinedPlayer1Id,
@@ -3782,6 +3796,11 @@ export async function quickMatchFirestoreRoom(
           );
           const unifiedJoin = buildUnifiedBoardAndMoveFields(updatedGameState, 'GAME_START', player.id);
 
+          const initialTankMatch =
+            gameId === 'tank_battle'
+              ? buildInitialTankMatchState(startId, nowMs, nextPlayers)
+              : null;
+
           tx.update(targetRoomRef, {
             roomId: lobbyActiveRoomId,
             roomCode: lobbyActiveRoomId,
@@ -3807,6 +3826,7 @@ export async function quickMatchFirestoreRoom(
             status: nextStatus,
             gameStateJson: JSON.stringify(updatedGameState),
             ...unifiedJoin,
+            ...(initialTankMatch ? { tankMatch: initialTankMatch } : {}),
             moveAction: 'GAME_START',
             currentTurn: joinedPlayer1Id,
             currentTurnUserId: joinedPlayer1Id,
@@ -3851,6 +3871,7 @@ export async function quickMatchFirestoreRoom(
               players: nextPlayers,
               boardState: updatedGameState,
               gameState: updatedGameState,
+              ...(initialTankMatch ? { tankMatch: initialTankMatch } : {}),
               diceRoll: unifiedJoin.diceRoll,
               lastMove: unifiedJoin.lastMove,
               currentTurn: joinedPlayer1Id,
@@ -4096,6 +4117,11 @@ export async function activateDemoOpponentInRoom(
         [botPlayer.id]: 0,
       };
 
+      const initialTankMatch =
+        gameId === 'tank_battle'
+          ? buildInitialTankMatchState(startId, Date.now(), parsed.players)
+          : null;
+
       tx.update(roomRef, {
         roomId: cleanCode,
         gameType: gameId,
@@ -4120,9 +4146,7 @@ export async function activateDemoOpponentInRoom(
         status: 'playing',
         gameStateJson: JSON.stringify(nextGameState),
         ...unifiedStart,
-        ...(gameId === 'tank_battle'
-          ? { tankMatch: buildInitialTankMatchState(startId, Date.now()) }
-          : {}),
+        ...(initialTankMatch ? { tankMatch: initialTankMatch } : {}),
         moveAction: 'GAME_START',
         currentTurn: joinedPlayer1Id,
         currentTurnUserId: joinedPlayer1Id,
@@ -4167,6 +4191,7 @@ export async function activateDemoOpponentInRoom(
         players: nextPlayers,
         boardState: nextGameState,
         gameState: nextGameState,
+        ...(initialTankMatch ? { tankMatch: initialTankMatch } : {}),
         diceRoll: unifiedStart.diceRoll,
         lastMove: unifiedStart.lastMove,
         currentTurn: joinedPlayer1Id,
@@ -4336,15 +4361,55 @@ function buildInitialGameStateForGame(
 
 export function buildInitialTankMatchState(
   roundStartId: string,
-  countdownStartedAt: number | null = null
+  countdownStartedAt: number | null = null,
+  roomPlayers?: RoomPlayer[]
 ) {
+  const nowMs = Date.now();
+  const southSpawns = [
+    { x: 380, y: 1080 },
+    { x: 1220, y: 1080 },
+    { x: 600, y: 1100 },
+    { x: 1000, y: 1100 },
+  ];
+  const colors = ['#2563EB', '#0EA5E9', '#10B981', '#A855F7'];
+  const seededPlayers: Record<string, any> = {};
+  if (Array.isArray(roomPlayers)) {
+    roomPlayers.forEach((rp, idx) => {
+      if (!rp?.id) return;
+      const key = normalizeTankPlayerKey(rp.id);
+      const sp = southSpawns[idx % southSpawns.length];
+      seededPlayers[key] = {
+        id: rp.id,
+        uid: rp.id,
+        name: rp.name || `Player ${idx + 1}`,
+        color: colors[idx % colors.length],
+        isBot: false,
+        team: 'south',
+        x: sp.x,
+        y: sp.y,
+        vx: 0,
+        vy: 0,
+        angle: -Math.PI / 2,
+        turretAngle: -Math.PI / 2,
+        hp: 100,
+        maxHp: 100,
+        alive: true,
+        isAlive: true,
+        kills: 0,
+        spawnProtectionUntil: (countdownStartedAt || nowMs) + 6000,
+        lastSeen: nowMs,
+        updatedAtMs: nowMs,
+      };
+    });
+  }
+
   return {
     roundStartId,
     countdownStartedAt,
     matchStartedAt: countdownStartedAt ? countdownStartedAt + 3000 : null,
-    players: {},
-    tanks: {},
-    bots: {},
+    players: seededPlayers,
+    tanks: seededPlayers,
+    bots: [],
     botsInitialized: false,
     bullets: {},
     shots: {},
@@ -4358,7 +4423,7 @@ export function buildInitialTankMatchState(
     winnerId: null,
     winnerName: null,
     finished: false,
-    updatedAtMs: Date.now(),
+    updatedAtMs: nowMs,
   };
 }
 
@@ -4389,7 +4454,7 @@ export async function startFirestoreGameRoom(
       gameStateJson: JSON.stringify(hydratedState),
       ...unified,
       ...(gameId === 'tank_battle'
-        ? { tankMatch: buildInitialTankMatchState(startId, Date.now()) }
+        ? { tankMatch: buildInitialTankMatchState(startId, Date.now(), parsedExisting?.players) }
         : {}),
       winnerId: null,
       isDraw: false,
@@ -4581,7 +4646,7 @@ export async function pushFirestoreTankSlice(
     claimedPowerUpId?: string;
     botHits?: Record<string, number>;
     hostWorld?: {
-      bots?: Record<string, any>;
+      bots?: Record<string, any> | Array<Record<string, any>>;
       botsInitialized?: boolean;
       botShots?: Array<Record<string, any>>;
       powerUps?: Array<Record<string, any>>;
@@ -4596,9 +4661,7 @@ export async function pushFirestoreTankSlice(
 ): Promise<void> {
   const cleanCode = normalizeRoomId(roomCode);
   if (!cleanCode) return;
-  const safeActorKey = String(params.actorId || 'player')
-    .replace(/[^A-Za-z0-9_-]/g, '_')
-    .slice(0, 48);
+  const safeActorKey = normalizeTankPlayerKey(params.actorId);
   const nowMs = Date.now();
   const moveId = `tank_${safeActorKey}_${nowMs}_${Math.random().toString(36).slice(2, 5)}`;
 
@@ -4713,7 +4776,8 @@ export async function pushFirestoreTankSlice(
 export async function rematchFirestoreGameRoom(
   roomCode: string,
   resetState: Record<string, any>,
-  firstTurnId: string
+  firstTurnId: string,
+  roomPlayers?: RoomPlayer[]
 ): Promise<void> {
   const cleanCode = normalizeRoomId(roomCode);
   if (!cleanCode) return;
@@ -4734,7 +4798,7 @@ export async function rematchFirestoreGameRoom(
       gameStateJson: JSON.stringify(stampedReset),
       ...unified,
       ...(isTankBattleRematch
-        ? { tankMatch: buildInitialTankMatchState(roundStartId, countdownStartedAt) }
+        ? { tankMatch: buildInitialTankMatchState(roundStartId, countdownStartedAt, roomPlayers) }
         : {}),
       winnerId: null,
       isDraw: false,

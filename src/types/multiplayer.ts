@@ -134,6 +134,7 @@ export interface TankSyncedShot {
   y: number;
   vx: number;
   vy: number;
+  damage?: number;
   createdAtMs: number;
 }
 
@@ -149,7 +150,7 @@ export interface TankBattleSyncedState {
   tanks?: Record<string, TankSyncedEntity>;
   shots?: Record<string, TankSyncedShot[]>;
   bullets?: Record<string, TankSyncedShot>;
-  bots?: Record<string, TankSyncedEntity>;
+  bots?: Record<string, TankSyncedEntity> | TankSyncedEntity[];
   botsInitialized?: boolean;
   botShots?: TankSyncedShot[];
   bricks?: Record<string, boolean>;
