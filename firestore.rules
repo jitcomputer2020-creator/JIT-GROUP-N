@@ -136,6 +136,14 @@ service cloud.firestore {
       allow delete: if isValidExistingDoc(roomId);
     }
 
+    // 10c. Symmetric Real-Time Tank Battle Live Rooms (/tank_live_rooms)
+    match /tank_live_rooms/{roomId} {
+      allow get: if isValidDocId(roomId);
+      allow list: if isBoundedQuery();
+      allow create, update: if isValidDocWrite(roomId);
+      allow delete: if isValidExistingDoc(roomId);
+    }
+
     // 11. Real-Time Random Matchmaking Queue (/jitgroup_matchmaking_queue)
     match /jitgroup_matchmaking_queue/{ticketId} {
       allow get: if isValidDocId(ticketId);

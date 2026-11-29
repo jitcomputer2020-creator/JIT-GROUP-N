@@ -174,6 +174,10 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
   const [joinError, setJoinError] = useState<string | null>(null);
   const [isRoomSubmitting, setIsRoomSubmitting] = useState(false);
   const [socketConnected, setSocketConnected] = useState(false);
+  const [tankLiveSyncStatus, setTankLiveSyncStatus] = useState<{
+    activeTanks: number;
+    expectedTanks: number;
+  }>({ activeTanks: 1, expectedTanks: 2 });
 
   // Floating Emoji Reactions & Truth & Dare state
   const [floatingReactions, setFloatingReactions] = useState<FloatingReactionItem[]>([]);
@@ -4596,6 +4600,20 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
                         Room #{currentRoom.roomCode.length > 8 ? currentRoom.roomCode.slice(0, 6).toUpperCase() : currentRoom.roomCode} · Live Match
                       </span>
                     </div>
+                    {selectedGame === 'tank_battle' && (
+                      <span
+                        className={`px-2.5 py-1 rounded-xl text-[11px] font-extrabold inline-flex items-center gap-1.5 border ${
+                          tankLiveSyncStatus.activeTanks >= tankLiveSyncStatus.expectedTanks
+                            ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-400/50'
+                            : 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-400/50'
+                        }`}
+                      >
+                        <Wifi className="w-3 h-3" />
+                        <span>
+                          Live Sync: {tankLiveSyncStatus.activeTanks}/{tankLiveSyncStatus.expectedTanks} Tanks Active
+                        </span>
+                      </span>
+                    )}
                     {selectedGame !== 'quiz' && selectedGame !== 'tank_battle' && currentRoom.status !== 'finished' && (
                       <span
                         className={`px-3 py-1 rounded-xl text-[11px] font-extrabold transition-colors ${
@@ -5563,11 +5581,13 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
                 aiDifficulty={aiDifficulty}
                 currentRoom={currentRoom}
                 activePlayerId={activePlayer.id}
+                activePlayerPhone={currentUser?.contactNumber}
                 activePlayerName={activePlayer.name}
                 isWaitingSpectator={isWaitingSpectator}
                 syncedState={tankSyncedState}
                 onSendDataChannel={voiceChat.sendDataChannelMessage}
                 onSubscribeDataChannel={voiceChat.subscribeDataChannel}
+                onLiveSyncStatusChange={setTankLiveSyncStatus}
                 onFastSync={(slice) => {
                   if (currentRoomRef.current) {
                     multiplayerSocket.sendMove(

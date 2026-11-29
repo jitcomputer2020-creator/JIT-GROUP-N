@@ -646,6 +646,9 @@ export function useRoomVoiceChat({
       }
 
       pc.ondatachannel = (event) => {
+        if (!event.channel || (event.channel.label && event.channel.label !== 'tank-live-sync')) {
+          return;
+        }
         attachDataChannel(normalizedTargetId, event.channel);
       };
 
@@ -687,7 +690,7 @@ export function useRoomVoiceChat({
       try {
         if (!dataChannelsRef.current.has(normalizedTargetId)) {
           try {
-            const dc = pc.createDataChannel('tank_sync', {
+            const dc = pc.createDataChannel('tank-live-sync', {
               ordered: false,
               maxRetransmits: 0,
             });

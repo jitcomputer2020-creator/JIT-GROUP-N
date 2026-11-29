@@ -90,6 +90,7 @@ export const COL = {
   userDirectory: 'jitgroup_user_directory',
   gameRooms: 'jitgroup_games',
   tankMatches: 'tankMatches',
+  tankLiveRooms: 'tank_live_rooms',
   matchmakingQueue: 'jitgroup_matchmaking_queue',
   friendRequests: 'jitgroup_friend_requests',
   notifications: 'jitgroup_notifications',
@@ -253,6 +254,16 @@ export function isSameUserId(
 export function normalizeTankPlayerKey(id: string | undefined | null): string {
   const comparable = normalizeComparableUserId(id) || String(id || 'player');
   return comparable.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 48);
+}
+
+export function buildTankSessionPlayerKey(
+  uid?: string | null,
+  phone?: string | null,
+  fallbackId?: string | null
+): string {
+  const raw = String(uid || phone || fallbackId || 'player').trim();
+  const sanitized = raw.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64);
+  return sanitized || 'player';
 }
 
 function isCloudTimestampExpired(ts: unknown, fallbackIso?: string): boolean {
@@ -4530,6 +4541,14 @@ export async function startFirestoreGameRoom(
       lastUpdated: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
+    if (gameId === 'tank_battle' && initialTankState) {
+      await resetTankLiveRoomState(
+        cleanCode,
+        startId,
+        Number(initialTankState.countdownStartedAt || Date.now()),
+        (initialTankState.bots as Record<string, any>) || {}
+      );
+    }
   } catch (err: any) {
     if (err?.code === 'permission-denied') {
       handleFirestoreError(err, OperationType.UPDATE, `gameRooms/${cleanCode}`);
@@ -5040,6 +5059,131 @@ export function subscribeToTankMatchPlayers(
   );
 }
 
+export async function pushTankLivePlayerState(
+  roomId: string,
+  playerKey: string,
+  playerState: Record<string, any>
+): Promise<void> {
+  const cleanRoomId = normalizeRoomId(String(roomId || ''));
+  const safeKey = buildTankSessionPlayerKey(playerKey);
+  if (!cleanRoomId || !safeKey) return;
+  const nowMs = Number(playerState?.updatedAt || Date.now());
+  const safePlayer = toFirestoreSafeValue(
+    {
+      ...playerState,
+      playerKey: safeKey,
+      updatedAt: nowMs,
+    },
+    false
+  );
+  try {
+    await setDoc(
+      doc(db, COL.tankLiveRooms, cleanRoomId),
+      {
+        roomId: cleanRoomId,
+        players: {
+          [safeKey]: safePlayer,
+        },
+        updatedAt: nowMs,
+      },
+      { merge: true }
+    );
+  } catch (err: any) {
+    if (err?.code !== 'permission-denied') {
+      console.warn('pushTankLivePlayerState notice:', err);
+    }
+  }
+}
+
+export async function pushTankLiveWorldState(
+  roomId: string,
+  worldPatch: Record<string, any>
+): Promise<void> {
+  const cleanRoomId = normalizeRoomId(String(roomId || ''));
+  if (!cleanRoomId || !worldPatch || typeof worldPatch !== 'object') return;
+  const nowMs = Date.now();
+  const safePatch = toFirestoreSafeValue(
+    {
+      ...worldPatch,
+      roomId: cleanRoomId,
+      updatedAt: nowMs,
+    },
+    false
+  );
+  try {
+    await setDoc(doc(db, COL.tankLiveRooms, cleanRoomId), safePatch, { merge: true });
+  } catch (err: any) {
+    if (err?.code !== 'permission-denied') {
+      console.warn('pushTankLiveWorldState notice:', err);
+    }
+  }
+}
+
+export async function resetTankLiveRoomState(
+  roomId: string,
+  roundStartId: string,
+  countdownStartedAt: number,
+  bots: Record<string, any>
+): Promise<void> {
+  const cleanRoomId = normalizeRoomId(String(roomId || ''));
+  if (!cleanRoomId) return;
+  const safeDoc = toFirestoreSafeValue(
+    {
+      roomId: cleanRoomId,
+      roundStartId,
+      countdownStartedAt,
+      matchStartedAt: countdownStartedAt + 3000,
+      players: {},
+      bots: bots || buildDefaultTankBotsMap(countdownStartedAt),
+      botShots: [],
+      powerUps: [
+        { id: `pu_${countdownStartedAt}_1`, type: 'shield', x: 480, y: 740 },
+        { id: `pu_${countdownStartedAt}_2`, type: 'rapid', x: 1120, y: 740 },
+      ],
+      destroyedBricks: {},
+      claimedPowerUps: {},
+      botHits: {},
+      flagUnlocked: false,
+      finished: false,
+      winnerId: null,
+      winnerName: null,
+      matchRewardClaimedBy: {},
+      updatedAt: countdownStartedAt,
+    },
+    false
+  );
+  try {
+    await setDoc(doc(db, COL.tankLiveRooms, cleanRoomId), safeDoc);
+  } catch (err: any) {
+    if (err?.code !== 'permission-denied') {
+      console.warn('resetTankLiveRoomState notice:', err);
+    }
+  }
+}
+
+export function subscribeToTankLiveRoom(
+  roomId: string,
+  onSnapshotData: (data: Record<string, any>) => void
+): Unsubscribe {
+  const cleanRoomId = normalizeRoomId(String(roomId || ''));
+  if (!cleanRoomId) return () => {};
+  return onSnapshot(
+    doc(db, COL.tankLiveRooms, cleanRoomId),
+    (snap) => {
+      if (!snap.exists()) return;
+      const data = snap.data();
+      if (data && typeof data === 'object') {
+        onSnapshotData(data as Record<string, any>);
+      }
+    },
+    (err) => {
+      if ((err as any)?.code !== 'permission-denied') {
+        console.warn('subscribeToTankLiveRoom notice:', err);
+      }
+    }
+  );
+}
+
 export async function rematchFirestoreGameRoom(
   roomCode: string,
   resetState: Record<string, any>,
@@ -5076,6 +5220,14 @@ export async function rematchFirestoreGameRoom(
       lastUpdated: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
+    if (isTankBattleRematch && initialTankState) {
+      await resetTankLiveRoomState(
+        cleanCode,
+        roundStartId,
+        countdownStartedAt,
+        (initialTankState.bots as Record<string, any>) || {}
+      );
+    }
   } catch (err: any) {
     if (err?.code === 'permission-denied') {
       handleFirestoreError(err, OperationType.UPDATE, `gameRooms/${cleanCode}`);
