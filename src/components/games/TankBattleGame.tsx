@@ -21,9 +21,12 @@ import {
 import {
   buildDefaultTankBotsMap,
   isSameUserId,
+  normalizeRoomId,
   normalizeTankPlayerKey,
   pushFirestoreTankSlice,
+  pushTankMatchPlayerPose,
   subscribeToTankBattleRoom,
+  subscribeToTankMatchPlayers,
 } from '../../lib/firebase';
 import { soundFx } from '../../utils/soundFx';
 import { Shield, Zap, Flame, Wrench, RotateCcw, Trophy, Flag, Lock, Unlock, Crosshair } from 'lucide-react';
@@ -49,7 +52,7 @@ const LANE_BOUNDS: ReadonlyArray<readonly [number, number]> = [
 ];
 const STALE_PLAYER_TIMEOUT_MS = 8000;
 const HEARTBEAT_INTERVAL_MS = 2500;
-const SYNC_THROTTLE_MS = 60; // ~16 updates/sec real-time player movement/angle/HP/bullet sync
+const SYNC_THROTTLE_MS = 50; // 20 updates/sec bi-directional P1 <-> P2 movement/angle sync
 const HOST_WORLD_SYNC_MS = 70; // Host authoritative bots object map sync cadence
 const BULLET_RADIUS = 5;
 const BASE_COOLDOWN_MS = 420;
@@ -95,6 +98,8 @@ interface TankBattleGameProps {
   isWaitingSpectator?: boolean;
   syncedState: TankBattleSyncedState | null;
   onFastSync?: (state: TankBattleSyncedState) => void;
+  onSendDataChannel?: (payload: unknown) => void;
+  onSubscribeDataChannel?: (listener: (data: any, fromPeerId: string) => void) => () => void;
   onRequestRematch: () => void;
   onMatchFinish: (
     outcome: 'win' | 'loss' | 'draw',
@@ -195,6 +200,42 @@ function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
 }
 
+function lerp(current: number, target: number, alpha: number): number {
+  return current + (target - current) * alpha;
+}
+
+function extractPoseTs(entity: Partial<TankSyncedEntity> | null | undefined): number {
+  if (!entity || typeof entity !== 'object') return 0;
+  return Number(entity.ts ?? entity.updatedAtMs ?? entity.updatedAt ?? entity.lastSeen ?? 0);
+}
+
+function mergeTankMapsByTimestamp(
+  ...maps: Array<Record<string, TankSyncedEntity> | undefined | null>
+): Record<string, TankSyncedEntity> {
+  const merged: Record<string, TankSyncedEntity> = {};
+  maps.forEach((source) => {
+    if (!source || typeof source !== 'object') return;
+    Object.entries(source).forEach(([rawKey, entry]) => {
+      if (!entry || typeof entry !== 'object') return;
+      const rawUid = String(entry.uid || entry.id || rawKey || '').trim();
+      if (!rawUid || entry.isBot || rawUid.startsWith('bot_') || rawUid.startsWith('ai_')) return;
+      const safeKey = normalizeTankPlayerKey(rawUid);
+      const prev = merged[safeKey];
+      const prevTs = extractPoseTs(prev);
+      const incomingTs = extractPoseTs(entry);
+      if (prev && prevTs > 0 && (incomingTs <= 0 || incomingTs < prevTs)) {
+        return;
+      }
+      merged[safeKey] = {
+        ...entry,
+        id: rawUid,
+        uid: rawUid,
+      };
+    });
+  });
+  return merged;
+}
+
 function angleDiff(a: number, b: number): number {
   let d = b - a;
   while (d > Math.PI) d -= Math.PI * 2;
@@ -213,6 +254,8 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
   isWaitingSpectator = false,
   syncedState,
   onFastSync,
+  onSendDataChannel,
+  onSubscribeDataChannel,
   onRequestRematch,
   onMatchFinish,
 }) => {
@@ -220,6 +263,9 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
   const joyWrapRef = useRef<HTMLDivElement | null>(null);
 
   const [directTankState, setDirectTankState] = useState<TankBattleSyncedState | null>(null);
+  const [directTankMatchesPlayers, setDirectTankMatchesPlayers] = useState<
+    Record<string, TankSyncedEntity>
+  >({});
   const [directHostId, setDirectHostId] = useState<string | null>(null);
 
   const isMultiplayer = Boolean(currentRoom && gameMode !== 'ai');
@@ -234,19 +280,29 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
     const code = currentRoom?.roomCode;
     if (!isMultiplayer || !code) {
       setDirectTankState(null);
+      setDirectTankMatchesPlayers({});
       setDirectHostId(null);
       return;
     }
-    const unsubscribe = subscribeToTankBattleRoom(code, ({ tankBattle, hostId }) => {
+    const unsubRoom = subscribeToTankBattleRoom(code, ({ tankBattle, hostId }) => {
       if (hostId) setDirectHostId(hostId);
       if (tankBattle) setDirectTankState(tankBattle);
     });
+    const unsubTankMatches = subscribeToTankMatchPlayers(code, (playersMap) => {
+      if (playersMap && typeof playersMap === 'object') {
+        Object.entries(playersMap).forEach(([k, pt]) => {
+          applyRemotePlayerUpdate(pt as Partial<TankSyncedEntity>, k);
+        });
+      }
+      setDirectTankMatchesPlayers(playersMap as Record<string, TankSyncedEntity>);
+    });
     return () => {
-      unsubscribe();
+      unsubRoom();
+      unsubTankMatches();
     };
   }, [isMultiplayer, currentRoom?.roomCode]);
 
-  // Merge authoritative Firestore room.tankBattle / tankMatch / boardState with fast WS deltas
+  // Merge authoritative Firestore room.tankBattle / tankMatches / boardState with fast WS & WebRTC deltas (newest ts wins)
   const effectiveSyncedState = useMemo<TankBattleSyncedState | null>(() => {
     const roomTankMatch: TankBattleSyncedState | null =
       directTankState ||
@@ -255,7 +311,13 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
       (currentRoom?.boardState && typeof currentRoom.boardState === 'object'
         ? (currentRoom.boardState as TankBattleSyncedState)
         : null);
-    if (!roomTankMatch && !syncedState) return null;
+    if (
+      !roomTankMatch &&
+      !syncedState &&
+      Object.keys(directTankMatchesPlayers).length === 0
+    ) {
+      return null;
+    }
 
     const directBotsList = extractBotsList(directTankState?.bots);
     const roomBotsList = extractBotsList((currentRoom?.tankBattle || currentRoom?.tankMatch)?.bots);
@@ -267,21 +329,23 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
         ? wsBotsList
         : roomBotsList;
 
+    const mergedPlayers = mergeTankMapsByTimestamp(
+      currentRoom?.tankBattle?.tanks,
+      currentRoom?.tankBattle?.players,
+      currentRoom?.tankMatch?.tanks,
+      currentRoom?.tankMatch?.players,
+      directTankState?.tanks,
+      directTankState?.players,
+      syncedState?.tanks,
+      syncedState?.players,
+      directTankMatchesPlayers
+    );
+
     return {
       ...(roomTankMatch || {}),
       ...(syncedState || {}),
-      players: {
-        ...(currentRoom?.tankBattle?.players || currentRoom?.tankMatch?.players || {}),
-        ...(directTankState?.players || {}),
-        ...(syncedState?.players || {}),
-      },
-      tanks: {
-        ...(currentRoom?.tankBattle?.tanks || currentRoom?.tankMatch?.tanks || {}),
-        ...(directTankState?.tanks || {}),
-        ...(directTankState?.players || {}),
-        ...(syncedState?.tanks || {}),
-        ...(syncedState?.players || {}),
-      },
+      players: mergedPlayers,
+      tanks: mergedPlayers,
       shots: {
         ...(roomTankMatch?.shots || {}),
         ...(syncedState?.shots || {}),
@@ -400,6 +464,8 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
   const remotePlayerHeartbeatRef = useRef<
     Map<string, { remoteStamp: number; localObservedAt: number }>
   >(new Map());
+  const remotePlayerLastTsRef = useRef<Map<string, number>>(new Map());
+  const tankMatchesWriteInFlightRef = useRef<boolean>(false);
   const pendingTimersRef = useRef<Set<number>>(new Set());
 
   const localTankRef = useRef<LocalTank | null>(null);
@@ -444,6 +510,7 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
     isBotFilledRandom,
     mySafeKey,
     onFastSync,
+    onSendDataChannel,
     onMatchFinish,
   });
   propsRef.current = {
@@ -458,6 +525,7 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
     isBotFilledRandom,
     mySafeKey,
     onFastSync,
+    onSendDataChannel,
     onMatchFinish,
   };
 
@@ -564,6 +632,7 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
         lastSeen: now,
         updatedAt: now,
         updatedAtMs: now,
+        ts: now,
       };
 
       const myActiveShots = bulletsRef.current
@@ -654,6 +723,21 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
         };
       }
 
+      if (propsRef.current.onSendDataChannel) {
+        propsRef.current.onSendDataChannel({
+          type: 'TANK_POSE',
+          roomId: room.roomCode,
+          player: myTankPayload,
+        });
+        newlyFiredBullets.forEach((nb) => {
+          propsRef.current.onSendDataChannel?.({
+            type: 'TANK_SHOT',
+            roomId: room.roomCode,
+            shot: nb,
+          });
+        });
+      }
+
       if (propsRef.current.onFastSync) {
         const bulletsMapPatch: Record<string, TankSyncedShot> = {};
         newlyFiredBullets.forEach((nb) => {
@@ -681,6 +765,19 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
           byPlayerId: pid,
           updatedAt: now,
           timestamp: now,
+          ts: now,
+        });
+      }
+
+      if (!tankMatchesWriteInFlightRef.current) {
+        tankMatchesWriteInFlightRef.current = true;
+        void pushTankMatchPlayerPose(String(room.roomCode), {
+          ...myTankPayload,
+          uid: myT.id,
+          isAlive: myT.alive,
+          ts: now,
+        }).finally(() => {
+          tankMatchesWriteInFlightRef.current = false;
         });
       }
 
@@ -703,6 +800,107 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
               finished: true,
             }
           : {}),
+      });
+    },
+    []
+  );
+
+  // Strict monotonic remote player merge helper (never overwrites live ts > 0 coordinates with defaults or stale packets)
+  const applyRemotePlayerUpdate = useCallback(
+    (tData: Partial<TankSyncedEntity> | null | undefined, fallbackKey?: string) => {
+      if (!tData || typeof tData !== 'object') return;
+      const { activePlayerId: pid, mySafeKey: selfKey } = propsRef.current;
+      const remoteUid = String(tData.uid || tData.id || fallbackKey || '').trim();
+      if (!remoteUid || tData.isBot || remoteUid.startsWith('bot_') || remoteUid.startsWith('ai_')) {
+        return;
+      }
+      const normalizedKey = normalizeTankPlayerKey(remoteUid);
+      if (
+        normalizedKey === selfKey ||
+        fallbackKey === selfKey ||
+        isSameUserId(remoteUid, pid)
+      ) {
+        return;
+      }
+
+      const incomingTs = extractPoseTs(tData);
+      const prevTs = remotePlayerLastTsRef.current.get(normalizedKey) ?? 0;
+      if (prevTs > 0 && incomingTs <= 0) return;
+      if (prevTs > 0 && incomingTs < prevTs) return;
+      if (incomingTs > 0) {
+        remotePlayerLastTsRef.current.set(normalizedKey, incomingTs);
+      }
+
+      const nowObserve = Date.now();
+      const existing = remoteTanksRef.current.get(normalizedKey);
+      const prevHb = remotePlayerHeartbeatRef.current.get(normalizedKey);
+      if (!prevHb) {
+        remotePlayerHeartbeatRef.current.set(normalizedKey, {
+          remoteStamp: incomingTs,
+          localObservedAt: nowObserve,
+        });
+      } else {
+        const nextX = typeof tData.x === 'number' ? tData.x : existing?.x ?? 800;
+        const nextY = typeof tData.y === 'number' ? tData.y : existing?.y ?? 1090;
+        const poseChanged =
+          !existing ||
+          Math.abs((existing.targetX ?? existing.x) - nextX) > 0.5 ||
+          Math.abs((existing.targetY ?? existing.y) - nextY) > 0.5 ||
+          existing.hp !== tData.hp;
+        if (incomingTs !== prevHb.remoteStamp || poseChanged) {
+          remotePlayerHeartbeatRef.current.set(normalizedKey, {
+            remoteStamp: incomingTs,
+            localObservedAt: nowObserve,
+          });
+        }
+      }
+
+      const isRemoteAlive =
+        typeof tData.isAlive === 'boolean'
+          ? tData.isAlive
+          : typeof tData.alive === 'boolean'
+          ? tData.alive
+          : Number(tData.hp ?? existing?.hp ?? 100) > 0;
+
+      const nextX = typeof tData.x === 'number' ? tData.x : existing?.x ?? 800;
+      const nextY = typeof tData.y === 'number' ? tData.y : existing?.y ?? 1090;
+      const nextAngle =
+        typeof tData.angle === 'number' ? tData.angle : existing?.angle ?? -Math.PI / 2;
+      const nextTurretAngle =
+        typeof tData.turretAngle === 'number'
+          ? tData.turretAngle
+          : existing?.turretAngle ?? nextAngle;
+
+      // Snap immediately on first real live packet (prevTs === 0 && incomingTs > 0) so spawn placeholders never drift slowly
+      const shouldSnap = !existing || (prevTs === 0 && incomingTs > 0);
+
+      remoteTanksRef.current.set(normalizedKey, {
+        ...(existing || {}),
+        ...tData,
+        id: remoteUid,
+        uid: remoteUid,
+        name: tData.name || existing?.name || 'Commander',
+        isBot: false,
+        team: tData.team || existing?.team || 'south',
+        hp: typeof tData.hp === 'number' ? tData.hp : existing?.hp ?? 100,
+        maxHp: typeof tData.maxHp === 'number' ? tData.maxHp : existing?.maxHp ?? 100,
+        kills: typeof tData.kills === 'number' ? tData.kills : existing?.kills ?? 0,
+        alive: isRemoteAlive,
+        isAlive: isRemoteAlive,
+        vx: tData.vx ?? existing?.vx ?? 0,
+        vy: tData.vy ?? existing?.vy ?? 0,
+        cooldownUntil: 0,
+        isLocal: false,
+        x: shouldSnap ? nextX : existing.x,
+        y: shouldSnap ? nextY : existing.y,
+        angle: shouldSnap ? nextAngle : existing.angle,
+        turretAngle: shouldSnap ? nextTurretAngle : existing.turretAngle ?? existing.angle,
+        targetX: nextX,
+        targetY: nextY,
+        targetAngle: nextTurretAngle,
+        updatedAt: incomingTs || existing?.updatedAt || nowObserve,
+        updatedAtMs: incomingTs || existing?.updatedAtMs || nowObserve,
+        ts: incomingTs || existing?.ts || 0,
       });
     },
     []
@@ -734,6 +932,7 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
     seenBotHitIdsRef.current.clear();
     claimedPowerUpsRef.current = {};
     remotePlayerHeartbeatRef.current.clear();
+    remotePlayerLastTsRef.current.clear();
     bulletsRef.current = [];
     particlesRef.current = [];
     remoteTanksRef.current.clear();
@@ -815,7 +1014,10 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
       Object.entries(roomInitialTankState.players).forEach(([k, pt]) => {
         if (!pt || isSameUserId(pt.id || pt.uid || '', pid)) return;
         const nKey = normalizeTankPlayerKey(pt.id || pt.uid || k);
-        const rStamp = Number(pt.updatedAtMs ?? pt.updatedAt ?? pt.lastSeen ?? nowMs);
+        const rStamp = extractPoseTs(pt);
+        if (rStamp > 0) {
+          remotePlayerLastTsRef.current.set(nKey, rStamp);
+        }
         remotePlayerHeartbeatRef.current.set(nKey, {
           remoteStamp: rStamp,
           localObservedAt: nowMs,
@@ -823,6 +1025,7 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
         remoteTanksRef.current.set(nKey, {
           ...pt,
           id: pt.id || pt.uid || nKey,
+          uid: pt.uid || pt.id || nKey,
           alive: pt.isAlive ?? pt.alive ?? true,
           isAlive: pt.isAlive ?? pt.alive ?? true,
           cooldownUntil: 0,
@@ -830,6 +1033,7 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
           targetX: pt.x,
           targetY: pt.y,
           targetAngle: pt.turretAngle ?? pt.angle,
+          ts: rStamp,
         });
       });
     } else if (mp && room && Array.isArray(room.players)) {
@@ -866,8 +1070,9 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
           targetX: rsp.x,
           targetY: rsp.y,
           targetAngle: -Math.PI / 2,
-          updatedAt: nowMs,
-          updatedAtMs: nowMs,
+          updatedAt: 0,
+          updatedAtMs: 0,
+          ts: 0,
         });
       });
     }
@@ -1145,16 +1350,92 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
     pushSyncNow,
   ]);
 
-  // Background-tab-resilient Host sync heartbeat (180ms) in case Host tab is inactive during multi-tab tests
+  // Strict 50ms bi-directional broadcast (P1 <-> P2 Both Ways) via WebRTC DataChannel + Firestore tankMatches/{roomId}
   useEffect(() => {
-    if (!isMultiplayer || !isHost || isWaitingSpectator || !currentRoom?.roomCode) return;
-    const timer = window.setInterval(() => {
-      if (document.hidden && !matchEndRef.current.finished) {
+    const roomCode = currentRoom?.roomCode;
+    if (!isMultiplayer || !roomCode || isWaitingSpectator) return;
+    const cleanRoomId = normalizeRoomId(String(roomCode));
+    const intervalId = window.setInterval(() => {
+      if (matchEndRef.current.finished) return;
+      const myT = localTankRef.current;
+      if (!myT) return;
+      const now = Date.now();
+      const posePayload: TankSyncedEntity & { uid: string; isAlive: boolean; ts: number } = {
+        id: myT.id,
+        uid: myT.id,
+        name: myT.name,
+        color: myT.color || '#06B6D4',
+        isBot: false,
+        team: myT.team,
+        x: Math.round(myT.x),
+        y: Math.round(myT.y),
+        vx: Math.round(myT.vx || 0),
+        vy: Math.round(myT.vy || 0),
+        angle: Number(myT.angle.toFixed(2)),
+        turretAngle: Number((myT.turretAngle ?? myT.angle).toFixed(2)),
+        hp: myT.hp,
+        maxHp: myT.maxHp,
+        alive: myT.alive,
+        isAlive: myT.alive,
+        kills: myT.kills,
+        spawnProtectionUntil: myT.spawnProtectionUntil || 0,
+        shieldUntil: myT.shieldUntil || 0,
+        rapidUntil: myT.rapidUntil || 0,
+        speedUntil: myT.speedUntil || 0,
+        lastSeen: now,
+        updatedAt: now,
+        updatedAtMs: now,
+        ts: now,
+      };
+
+      if (propsRef.current.onSendDataChannel) {
+        propsRef.current.onSendDataChannel({
+          type: 'TANK_POSE',
+          roomId: cleanRoomId,
+          player: posePayload,
+        });
+      }
+
+      if (!tankMatchesWriteInFlightRef.current) {
+        tankMatchesWriteInFlightRef.current = true;
+        void pushTankMatchPlayerPose(cleanRoomId, posePayload).finally(() => {
+          tankMatchesWriteInFlightRef.current = false;
+        });
+      }
+
+      if (document.hidden && isHost) {
         pushSyncNow(false);
       }
-    }, 180);
-    return () => window.clearInterval(timer);
+    }, SYNC_THROTTLE_MS);
+    return () => window.clearInterval(intervalId);
   }, [isMultiplayer, isHost, isWaitingSpectator, currentRoom?.roomCode, pushSyncNow]);
+
+  // Direct WebRTC DataChannel listener for instant P2P 50ms TankBattle poses & shots
+  useEffect(() => {
+    const roomCode = currentRoom?.roomCode;
+    if (!isMultiplayer || !roomCode || !onSubscribeDataChannel) return;
+    const cleanRoomId = normalizeRoomId(String(roomCode));
+    return onSubscribeDataChannel((msg) => {
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.roomId && normalizeRoomId(String(msg.roomId)) !== cleanRoomId) return;
+      if (msg.type === 'TANK_POSE' && msg.player) {
+        applyRemotePlayerUpdate(msg.player, msg.player.uid || msg.player.id);
+      } else if (msg.type === 'TANK_SHOT' && msg.shot) {
+        const s = msg.shot as TankSyncedShot;
+        if (
+          s?.id &&
+          !isSameUserId(s.ownerId || s.ownerUid || '', propsRef.current.activePlayerId) &&
+          !seenShotIdsRef.current.has(s.id)
+        ) {
+          seenShotIdsRef.current.add(s.id);
+          bulletsRef.current.push({
+            ...s,
+            expiresAtMs: (s.createdAtMs || Date.now()) + 2400,
+          });
+        }
+      }
+    });
+  }, [isMultiplayer, currentRoom?.roomCode, onSubscribeDataChannel, applyRemotePlayerUpdate]);
 
   // Apply incoming synced Firestore/WS state without clobbering local player's tank or clearing Guest bots
   useEffect(() => {
@@ -1201,67 +1482,13 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
       });
     }
 
-    // 3. Merge remote real player tanks (keyed by normalized hostId/guestId) with 8s ghost tracking
-    const nowObserve = Date.now();
-    const incomingPlayers = {
-      ...(effectiveSyncedState.tanks || {}),
-      ...(effectiveSyncedState.players || {}),
-    };
+    // 3. Merge ALL remote real player tanks (uid !== myUid) strictly honoring ts > 0 recency
+    const incomingPlayers = mergeTankMapsByTimestamp(
+      effectiveSyncedState.tanks,
+      effectiveSyncedState.players
+    );
     Object.entries(incomingPlayers).forEach(([key, tData]) => {
-      if (!tData || typeof tData !== 'object') return;
-      const normalizedKey = normalizeTankPlayerKey(tData.id || tData.uid || key);
-      if (
-        normalizedKey === mySafeKey ||
-        key === mySafeKey ||
-        isSameUserId(tData.id || tData.uid || '', activePlayerId)
-      ) {
-        return;
-      }
-      const existing = remoteTanksRef.current.get(normalizedKey);
-      const rStamp = Number(tData.updatedAtMs ?? tData.updatedAt ?? tData.lastSeen ?? 0);
-      const prevHb = remotePlayerHeartbeatRef.current.get(normalizedKey);
-      if (!prevHb) {
-        remotePlayerHeartbeatRef.current.set(normalizedKey, {
-          remoteStamp: rStamp,
-          localObservedAt: nowObserve,
-        });
-      } else {
-        const poseChanged =
-          !existing ||
-          Math.abs((existing.targetX ?? existing.x) - tData.x) > 0.5 ||
-          Math.abs((existing.targetY ?? existing.y) - tData.y) > 0.5 ||
-          existing.hp !== tData.hp;
-        if (rStamp !== prevHb.remoteStamp || poseChanged) {
-          remotePlayerHeartbeatRef.current.set(normalizedKey, {
-            remoteStamp: rStamp,
-            localObservedAt: nowObserve,
-          });
-        }
-      }
-
-      const isRemoteAlive =
-        typeof tData.isAlive === 'boolean'
-          ? tData.isAlive
-          : typeof tData.alive === 'boolean'
-          ? tData.alive
-          : Number(tData.hp ?? 100) > 0;
-      remoteTanksRef.current.set(normalizedKey, {
-        ...tData,
-        id: tData.id || tData.uid || normalizedKey,
-        alive: isRemoteAlive,
-        isAlive: isRemoteAlive,
-        vx: tData.vx ?? 0,
-        vy: tData.vy ?? 0,
-        cooldownUntil: 0,
-        isLocal: false,
-        x: existing ? existing.x : tData.x,
-        y: existing ? existing.y : tData.y,
-        angle: existing ? existing.angle : tData.angle,
-        turretAngle: existing ? existing.turretAngle ?? existing.angle : tData.turretAngle ?? tData.angle,
-        targetX: tData.x,
-        targetY: tData.y,
-        targetAngle: tData.turretAngle ?? tData.angle,
-      });
+      applyRemotePlayerUpdate(tData, key);
     });
 
     // 4. Spawn remote player shots from both bullets map and shots arrays
@@ -1407,6 +1634,7 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
     isBotFilledRandom,
     isWaitingSpectator,
     initLocalMatch,
+    applyRemotePlayerUpdate,
     spawnExplosion,
     onMatchFinish,
   ]);
@@ -1585,19 +1813,26 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
         fireLocalShot();
       }
 
-      // 2. Smooth 60fps position & turret interpolation for remote human tanks (and P2's synced bots)
+      // 2. Smooth 60fps position & turret interpolation for ALL remote human tanks (and P2's synced bots)
+      const remoteAlpha = 0.35;
       const lerpPosFactor = Math.min(1, dt * 14);
       const lerpAngFactor = Math.min(1, dt * 16);
       remoteTanksRef.current.forEach((rt) => {
         if (!rt.alive) return;
         if (typeof rt.targetX === 'number' && typeof rt.targetY === 'number') {
-          rt.x += (rt.targetX - rt.x) * lerpPosFactor;
-          rt.y += (rt.targetY - rt.y) * lerpPosFactor;
+          const distToTarget = Math.hypot(rt.targetX - rt.x, rt.targetY - rt.y);
+          if (distToTarget > 280) {
+            rt.x = rt.targetX;
+            rt.y = rt.targetY;
+          } else {
+            rt.x = lerp(rt.x, rt.targetX, remoteAlpha);
+            rt.y = lerp(rt.y, rt.targetY, remoteAlpha);
+          }
         } else if (!isCountingDown && (rt.vx || rt.vy)) {
           moveTankWithCollision(rt, (rt.vx || 0) * dt * 0.55, (rt.vy || 0) * dt * 0.55);
         }
         if (typeof rt.targetAngle === 'number') {
-          rt.angle += angleDiff(rt.angle, rt.targetAngle) * lerpAngFactor;
+          rt.angle += angleDiff(rt.angle, rt.targetAngle) * remoteAlpha;
           rt.turretAngle = rt.angle;
         }
       });

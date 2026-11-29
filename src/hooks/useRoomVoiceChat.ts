@@ -67,6 +67,8 @@ export interface RoomVoiceChatState {
   togglePushToTalk: () => void;
   setPttPressed: (pressed: boolean) => void;
   clearVoiceError: () => void;
+  sendDataChannelMessage: (payload: unknown) => void;
+  subscribeDataChannel: (listener: (data: any, fromPeerId: string) => void) => () => void;
 }
 
 export function useRoomVoiceChat({
@@ -106,6 +108,8 @@ export function useRoomVoiceChat({
   const outgoingAudioCleanupRef = useRef<(() => void) | null>(null);
 
   const peerConnectionsRef = useRef<Map<string, RTCPeerConnection>>(new Map());
+  const dataChannelsRef = useRef<Map<string, RTCDataChannel>>(new Map());
+  const dataChannelListenersRef = useRef<Set<(data: any, fromPeerId: string) => void>>(new Set());
   const pendingIceRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
   const remoteAudioElsRef = useRef<Map<string, HTMLAudioElement>>(new Map());
   const remoteStreamsRef = useRef<Map<string, MediaStream>>(new Map());
@@ -525,16 +529,67 @@ export function useRoomVoiceChat({
     [ensureAudioContext, syncRemoteAudioMuteStates, teardownRemotePipeline]
   );
 
+  const attachDataChannel = useCallback((peerId: string, channel: RTCDataChannel) => {
+    const prev = dataChannelsRef.current.get(peerId);
+    if (prev && prev !== channel) {
+      try {
+        prev.onmessage = null;
+        prev.onclose = null;
+        prev.onerror = null;
+        prev.close();
+      } catch {
+        // ignore
+      }
+    }
+    dataChannelsRef.current.set(peerId, channel);
+    channel.onmessage = (event) => {
+      try {
+        const parsed = typeof event.data === 'string' ? JSON.parse(event.data) : event.data;
+        dataChannelListenersRef.current.forEach((listener) => {
+          try {
+            listener(parsed, peerId);
+          } catch {
+            // ignore listener error
+          }
+        });
+      } catch {
+        // ignore malformed JSON packet
+      }
+    };
+    channel.onclose = () => {
+      if (dataChannelsRef.current.get(peerId) === channel) {
+        dataChannelsRef.current.delete(peerId);
+      }
+    };
+    channel.onerror = () => {
+      // non-fatal data channel notice
+    };
+  }, []);
+
   const closePeerConnection = useCallback(
     (peerId: string) => {
       teardownRemotePipeline(peerId);
       remoteStreamsRef.current.delete(peerId);
+
+      const dc = dataChannelsRef.current.get(peerId);
+      if (dc) {
+        try {
+          dc.onmessage = null;
+          dc.onclose = null;
+          dc.onerror = null;
+          dc.close();
+        } catch {
+          // ignore
+        }
+        dataChannelsRef.current.delete(peerId);
+      }
 
       const pc = peerConnectionsRef.current.get(peerId);
       if (pc) {
         try {
           pc.onicecandidate = null;
           pc.ontrack = null;
+          pc.ondatachannel = null;
           pc.onconnectionstatechange = null;
           pc.close();
         } catch {
@@ -590,6 +645,10 @@ export function useRoomVoiceChat({
         }
       }
 
+      pc.ondatachannel = (event) => {
+        attachDataChannel(normalizedTargetId, event.channel);
+      };
+
       pc.onicecandidate = (event) => {
         if (event.candidate) {
           sendFirestoreVoiceSignal(currentRoomCode, {
@@ -617,20 +676,32 @@ export function useRoomVoiceChat({
       peerConnectionsRef.current.set(normalizedTargetId, pc);
       return pc;
     },
-    [attachRemoteAudioPipeline, closePeerConnection, localPeerId]
+    [attachDataChannel, attachRemoteAudioPipeline, closePeerConnection, localPeerId]
   );
 
   const sendOfferToPeer = useCallback(
     async (targetPeerId: string, currentRoomCode: string) => {
+      const normalizedTargetId = sanitizePeerId(targetPeerId);
       const pc = getOrCreatePeerConnection(targetPeerId, currentRoomCode);
       if (!pc || pc.signalingState !== 'stable') return;
       try {
+        if (!dataChannelsRef.current.has(normalizedTargetId)) {
+          try {
+            const dc = pc.createDataChannel('tank_sync', {
+              ordered: false,
+              maxRetransmits: 0,
+            });
+            attachDataChannel(normalizedTargetId, dc);
+          } catch {
+            // ignore if browser fails creating data channel
+          }
+        }
         const offer = await pc.createOffer({ offerToReceiveAudio: true });
         await pc.setLocalDescription(offer);
         if (offer.sdp) {
           await sendFirestoreVoiceSignal(currentRoomCode, {
             fromId: localPeerId,
-            toId: sanitizePeerId(targetPeerId),
+            toId: normalizedTargetId,
             signalType: 'offer',
             sdp: offer.sdp,
           });
@@ -639,7 +710,7 @@ export function useRoomVoiceChat({
         // Non-fatal negotiation retry handled on next signal
       }
     },
-    [getOrCreatePeerConnection, localPeerId]
+    [attachDataChannel, getOrCreatePeerConnection, localPeerId]
   );
 
   // Sync Firestore voice_peers & voice_signals for any active room (4-digit private, Quick Match, or Open Group)
@@ -988,6 +1059,35 @@ export function useRoomVoiceChat({
     setVoiceError(null);
   }, []);
 
+  const sendDataChannelMessage = useCallback((payload: unknown) => {
+    if (dataChannelsRef.current.size === 0) return;
+    let serialized: string;
+    try {
+      serialized = typeof payload === 'string' ? payload : JSON.stringify(payload);
+    } catch {
+      return;
+    }
+    dataChannelsRef.current.forEach((dc) => {
+      if (dc.readyState === 'open') {
+        try {
+          dc.send(serialized);
+        } catch {
+          // ignore transient send failure
+        }
+      }
+    });
+  }, []);
+
+  const subscribeDataChannel = useCallback(
+    (listener: (data: any, fromPeerId: string) => void) => {
+      dataChannelListenersRef.current.add(listener);
+      return () => {
+        dataChannelListenersRef.current.delete(listener);
+      };
+    },
+    []
+  );
+
   return {
     isMicEnabled,
     isSpeakerEnabled,
@@ -1005,5 +1105,7 @@ export function useRoomVoiceChat({
     togglePushToTalk,
     setPttPressed,
     clearVoiceError,
+    sendDataChannelMessage,
+    subscribeDataChannel,
   };
 }

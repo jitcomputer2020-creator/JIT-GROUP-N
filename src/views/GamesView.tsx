@@ -1123,6 +1123,29 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
               botHits: incoming.botHits || {},
             };
           }
+          const mergeTankMapByTs = (
+            prevMap?: Record<string, any>,
+            incMap?: Record<string, any>
+          ) => {
+            const out: Record<string, any> = { ...(prevMap || {}) };
+            if (incMap && typeof incMap === 'object') {
+              Object.entries(incMap).forEach(([k, val]) => {
+                if (!val || typeof val !== 'object') return;
+                const prevEntry = out[k];
+                const prevTs = Number(
+                  prevEntry?.ts ?? prevEntry?.updatedAtMs ?? prevEntry?.updatedAt ?? 0
+                );
+                const incTs = Number(
+                  val?.ts ?? val?.updatedAtMs ?? val?.updatedAt ?? 0
+                );
+                if (prevEntry && prevTs > 0 && (incTs <= 0 || incTs < prevTs)) {
+                  return;
+                }
+                out[k] = val;
+              });
+            }
+            return out;
+          };
           const incomingBotsCount = Array.isArray(incoming.bots)
             ? incoming.bots.length
             : incoming.bots && typeof incoming.bots === 'object'
@@ -1131,14 +1154,8 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
           return {
             ...(prev || {}),
             ...incoming,
-            players: {
-              ...(prev?.players || {}),
-              ...(incoming.players || {}),
-            },
-            tanks: {
-              ...(prev?.tanks || {}),
-              ...(incoming.tanks || {}),
-            },
+            players: mergeTankMapByTs(prev?.players, incoming.players),
+            tanks: mergeTankMapByTs(prev?.tanks, incoming.tanks),
             shots: {
               ...(prev?.shots || {}),
               ...(incoming.shots || {}),
@@ -5549,6 +5566,8 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
                 activePlayerName={activePlayer.name}
                 isWaitingSpectator={isWaitingSpectator}
                 syncedState={tankSyncedState}
+                onSendDataChannel={voiceChat.sendDataChannelMessage}
+                onSubscribeDataChannel={voiceChat.subscribeDataChannel}
                 onFastSync={(slice) => {
                   if (currentRoomRef.current) {
                     multiplayerSocket.sendMove(

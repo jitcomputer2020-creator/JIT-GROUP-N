@@ -128,6 +128,14 @@ service cloud.firestore {
       }
     }
 
+    // 10b. Real-Time Tank Battle 2D Per-Player Position Sync (/tankMatches)
+    match /tankMatches/{roomId} {
+      allow get: if isValidDocId(roomId);
+      allow list: if isBoundedQuery();
+      allow create, update: if isValidDocWrite(roomId);
+      allow delete: if isValidExistingDoc(roomId);
+    }
+
     // 11. Real-Time Random Matchmaking Queue (/jitgroup_matchmaking_queue)
     match /jitgroup_matchmaking_queue/{ticketId} {
       allow get: if isValidDocId(ticketId);

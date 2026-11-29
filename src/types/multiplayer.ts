@@ -125,6 +125,7 @@ export interface TankSyncedEntity {
   laneIndex?: number;
   updatedAt?: number;
   updatedAtMs: number;
+  ts?: number;
 }
 
 export interface TankSyncedShot {
@@ -177,6 +178,7 @@ export interface TankBattleSyncedState {
   updatedAt?: number;
   updatedAtMs?: number;
   timestamp?: number;
+  ts?: number;
 }
 
 export interface InGameChatMessage {

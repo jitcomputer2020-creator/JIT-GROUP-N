@@ -89,6 +89,7 @@ export const COL = {
   matchHistory: 'jitgroup_match_history',
   userDirectory: 'jitgroup_user_directory',
   gameRooms: 'jitgroup_games',
+  tankMatches: 'tankMatches',
   matchmakingQueue: 'jitgroup_matchmaking_queue',
   friendRequests: 'jitgroup_friend_requests',
   notifications: 'jitgroup_notifications',
@@ -4448,9 +4449,10 @@ export function buildInitialTankMatchState(
         isAlive: true,
         kills: 0,
         spawnProtectionUntil: (countdownStartedAt || nowMs) + 6000,
-        lastSeen: nowMs,
-        updatedAt: nowMs,
-        updatedAtMs: nowMs,
+        lastSeen: 0,
+        updatedAt: 0,
+        updatedAtMs: 0,
+        ts: 0,
       };
     });
   }
@@ -4750,7 +4752,11 @@ export async function pushFirestoreTankSlice(
   };
 
   if (params.myTank) {
-    const safeTank = toFirestoreSafeValue({ ...params.myTank, updatedAt: nowMs }, false);
+    const poseTs = Number(params.myTank.ts ?? params.myTank.updatedAtMs ?? nowMs);
+    const safeTank = toFirestoreSafeValue(
+      { ...params.myTank, updatedAt: poseTs, updatedAtMs: poseTs, ts: poseTs },
+      false
+    );
     patch[`boardState.tanks.${safeActorKey}`] = safeTank;
     patch[`tankBattle.players.${safeActorKey}`] = safeTank;
     patch[`tankBattle.tanks.${safeActorKey}`] = safeTank;
@@ -4942,6 +4948,94 @@ export function subscribeToTankBattleRoom(
     },
     (err) => {
       console.warn('TankBattle direct snapshot notice:', err);
+    }
+  );
+}
+
+export async function pushTankMatchPlayerPose(
+  roomId: string,
+  player: {
+    uid: string;
+    id?: string;
+    name: string;
+    x: number;
+    y: number;
+    vx?: number;
+    vy?: number;
+    angle: number;
+    turretAngle?: number;
+    hp: number;
+    maxHp?: number;
+    alive?: boolean;
+    isAlive: boolean;
+    kills?: number;
+    color?: string;
+    team?: 'south' | 'north';
+    spawnProtectionUntil?: number;
+    shieldUntil?: number;
+    rapidUntil?: number;
+    speedUntil?: number;
+    ts: number;
+  }
+): Promise<void> {
+  const cleanId = normalizeRoomId(String(roomId || ''));
+  const rawUid = String(player?.uid || player?.id || '').trim();
+  if (!cleanId || !rawUid) return;
+  const safeKey = normalizeTankPlayerKey(rawUid);
+  const tsVal = Number(player.ts || Date.now());
+  const safePose = toFirestoreSafeValue(
+    {
+      ...player,
+      id: rawUid,
+      uid: rawUid,
+      alive: typeof player.isAlive === 'boolean' ? player.isAlive : Boolean(player.alive ?? player.hp > 0),
+      isAlive: typeof player.isAlive === 'boolean' ? player.isAlive : Boolean(player.alive ?? player.hp > 0),
+      lastSeen: tsVal,
+      updatedAt: tsVal,
+      updatedAtMs: tsVal,
+      ts: tsVal,
+    },
+    false
+  );
+  try {
+    await setDoc(
+      doc(db, COL.tankMatches, cleanId),
+      {
+        roomId: cleanId,
+        players: {
+          [safeKey]: safePose,
+        },
+        updatedAtMs: tsVal,
+      },
+      { merge: true }
+    );
+  } catch (err: any) {
+    // Non-fatal fallback: jitgroup_games/{roomCode} continues mirroring players.{safeKey}
+    if (err?.code !== 'permission-denied') {
+      console.warn('pushTankMatchPlayerPose notice:', err);
+    }
+  }
+}
+
+export function subscribeToTankMatchPlayers(
+  roomId: string,
+  onPlayers: (players: Record<string, any>) => void
+): Unsubscribe {
+  const cleanId = normalizeRoomId(String(roomId || ''));
+  if (!cleanId) return () => {};
+  return onSnapshot(
+    doc(db, COL.tankMatches, cleanId),
+    (snap) => {
+      if (!snap.exists()) return;
+      const data = snap.data();
+      if (data?.players && typeof data.players === 'object') {
+        onPlayers(data.players as Record<string, any>);
+      }
+    },
+    (err) => {
+      if ((err as any)?.code !== 'permission-denied') {
+        console.warn('subscribeToTankMatchPlayers notice:', err);
+      }
     }
   );
 }
