@@ -838,11 +838,17 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
 
   const resetTankBattleState = useCallback((sync = false) => {
     awardedMatchRef.current.tank_battle = false;
+    const nowMs = Date.now();
+    const startId = `tank_${nowMs}_${Math.random().toString(36).slice(2, 6)}`;
     const freshTank: TankBattleSyncedState = {
+      players: {},
       tanks: {},
       shots: {},
+      bullets: {},
       bots: {},
+      botsInitialized: false,
       botShots: [],
+      bricks: {},
       broken: {},
       powerUps: [],
       claimedPowerUps: {},
@@ -851,11 +857,14 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
       winnerId: null,
       winnerName: null,
       finished: false,
-      _startId: `tank_${Date.now()}`,
+      countdownStartedAt: nowMs,
+      matchStartedAt: nowMs + 3000,
+      roundStartId: startId,
+      _startId: startId,
       moveSeq: 0,
-      moveId: `tank_reset_${Date.now()}`,
+      moveId: `tank_reset_${nowMs}`,
     };
-    setTankSyncedState(freshTank);
+    setTankSyncedState(sync ? freshTank : null);
     if (sync && currentRoomRef.current) {
       const room = currentRoomRef.current;
       multiplayerSocket.rematchGame(room.roomCode, freshTank);
@@ -1083,33 +1092,69 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
         setTruthDareState(gameState as TruthAndDareState);
       } else if (moveAction === 'TANK_MOVE') {
         const incoming = gameState as TankBattleSyncedState;
-        setTankSyncedState((prev) => ({
-          ...(prev || {}),
-          ...incoming,
-          tanks: {
-            ...(prev?.tanks || {}),
-            ...(incoming.tanks || {}),
-          },
-          shots: {
-            ...(prev?.shots || {}),
-            ...(incoming.shots || {}),
-          },
-          broken: {
-            ...(prev?.broken || {}),
-            ...(incoming.broken || {}),
-          },
-          claimedPowerUps: {
-            ...(prev?.claimedPowerUps || {}),
-            ...(incoming.claimedPowerUps || {}),
-          },
-          botHits: {
-            ...(prev?.botHits || {}),
-            ...(incoming.botHits || {}),
-          },
-          bots: incoming.bots !== undefined ? incoming.bots : prev?.bots,
-          botShots: incoming.botShots !== undefined ? incoming.botShots : prev?.botShots,
-          powerUps: incoming.powerUps !== undefined ? incoming.powerUps : prev?.powerUps,
-        }));
+        setTankSyncedState((prev) => {
+          const isNewRound = Boolean(
+            (incoming.roundStartId && incoming.roundStartId !== prev?.roundStartId) ||
+              (incoming._startId && incoming._startId !== prev?._startId)
+          );
+          if (isNewRound) {
+            return {
+              ...incoming,
+              players: incoming.players || {},
+              tanks: incoming.tanks || {},
+              shots: incoming.shots || {},
+              bullets: incoming.bullets || {},
+              bricks: incoming.bricks || {},
+              broken: incoming.broken || {},
+              claimedPowerUps: incoming.claimedPowerUps || {},
+              botHits: incoming.botHits || {},
+            };
+          }
+          const incomingBotsCount =
+            incoming.bots && typeof incoming.bots === 'object'
+              ? Object.keys(incoming.bots).length
+              : 0;
+          return {
+            ...(prev || {}),
+            ...incoming,
+            players: {
+              ...(prev?.players || {}),
+              ...(incoming.players || {}),
+            },
+            tanks: {
+              ...(prev?.tanks || {}),
+              ...(incoming.tanks || {}),
+            },
+            shots: {
+              ...(prev?.shots || {}),
+              ...(incoming.shots || {}),
+            },
+            bullets: {
+              ...(prev?.bullets || {}),
+              ...(incoming.bullets || {}),
+            },
+            bricks: {
+              ...(prev?.bricks || {}),
+              ...(incoming.bricks || {}),
+            },
+            broken: {
+              ...(prev?.broken || {}),
+              ...(incoming.broken || {}),
+            },
+            claimedPowerUps: {
+              ...(prev?.claimedPowerUps || {}),
+              ...(incoming.claimedPowerUps || {}),
+            },
+            botHits: {
+              ...(prev?.botHits || {}),
+              ...(incoming.botHits || {}),
+            },
+            bots: incomingBotsCount > 0 ? incoming.bots : prev?.bots,
+            botsInitialized: Boolean(incoming.botsInitialized || prev?.botsInitialized),
+            botShots: incoming.botShots !== undefined ? incoming.botShots : prev?.botShots,
+            powerUps: incoming.powerUps !== undefined ? incoming.powerUps : prev?.powerUps,
+          };
+        });
       }
     },
     [
@@ -1211,12 +1256,19 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
 
           // Ensure all players start on a clean board on GAME_START or waiting->active/in_game transition
           const incomingStartId =
-            typeof room.gameState?._startId === 'string' ? room.gameState._startId : null;
+            typeof room.tankMatch?.roundStartId === 'string' && room.tankMatch.roundStartId
+              ? room.tankMatch.roundStartId
+              : typeof room.gameState?._startId === 'string'
+              ? room.gameState._startId
+              : null;
           const isFreshGameStart =
-            (moveAction === 'GAME_START' && incomingStartId && incomingStartId !== lastStartIdRef.current) ||
+            ((moveAction === 'GAME_START' || moveAction === 'REMATCH') &&
+              incomingStartId &&
+              incomingStartId !== lastStartIdRef.current) ||
             ((wasStatus === 'waiting' || !wasStartedBefore) &&
               isRoomActive &&
-              (!room.gameState || !room.gameState.moveId));
+              (!room.gameState || !room.gameState.moveId) &&
+              !room.tankMatch?.botsInitialized);
 
           if (!wasStartedBefore && isRoomActive && room.isPublicMatch && !room.isOpenGroup) {
             if (lastMatchToastRoomRef.current !== room.roomCode) {
@@ -1268,7 +1320,10 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
             });
           }
 
-          const syncedBoardState = room.boardState || room.gameState;
+          const syncedBoardState =
+            room.gameId === 'tank_battle'
+              ? room.tankMatch || room.boardState || room.gameState
+              : room.boardState || room.gameState;
           const inferredAction =
             room.gameId === 'ludo'
               ? 'LUDO_MOVE'
@@ -1295,7 +1350,8 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
                   Array.isArray(syncedBoardState.coins) &&
                   syncedBoardState.coins.length > 0) ||
                 (room.gameId === 'tank_battle' &&
-                  ((syncedBoardState.tanks && Object.keys(syncedBoardState.tanks).length > 0) ||
+                  ((syncedBoardState.players && Object.keys(syncedBoardState.players).length > 0) ||
+                    (syncedBoardState.tanks && Object.keys(syncedBoardState.tanks).length > 0) ||
                     (syncedBoardState.bots && Object.keys(syncedBoardState.bots).length > 0))) ||
                 (room.gameId !== 'carrom' &&
                   room.gameId !== 'tank_battle' &&
@@ -1578,11 +1634,17 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
       settled = true;
       clearAiTimers();
       awardedMatchRef.current.tictactoe = false;
-      const syncedBoard = room.boardState || room.gameState;
+      const syncedBoard =
+        room.gameId === 'tank_battle'
+          ? room.tankMatch || room.boardState || room.gameState
+          : room.boardState || room.gameState;
       const hasExistingMoves = Boolean(
-        syncedBoard &&
-          (syncedBoard.moveId ||
-            (Array.isArray(syncedBoard.board) && syncedBoard.board.some((c: any) => c !== null)))
+        (room.gameId === 'tank_battle' &&
+          (room.tankMatch?.botsInitialized ||
+            (room.tankMatch?.players && Object.keys(room.tankMatch.players).length > 0))) ||
+          (syncedBoard &&
+            (syncedBoard.moveId ||
+              (Array.isArray(syncedBoard.board) && syncedBoard.board.some((c: any) => c !== null))))
       );
       if (!hasExistingMoves) {
         resetChess(false);

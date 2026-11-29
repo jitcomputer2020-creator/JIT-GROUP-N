@@ -101,7 +101,9 @@ export type TankPowerUpType = 'shield' | 'rapid' | 'speed' | 'repair';
 
 export interface TankSyncedEntity {
   id: string;
+  uid?: string;
   name: string;
+  color?: string;
   isBot: boolean;
   team: 'south' | 'north';
   x: number;
@@ -113,16 +115,20 @@ export interface TankSyncedEntity {
   hp: number;
   maxHp: number;
   alive: boolean;
+  isAlive?: boolean;
   kills: number;
+  spawnProtectionUntil?: number;
   shieldUntil?: number;
   rapidUntil?: number;
   speedUntil?: number;
+  lastSeen?: number;
   updatedAtMs: number;
 }
 
 export interface TankSyncedShot {
   id: string;
   ownerId: string;
+  ownerUid?: string;
   team: 'south' | 'north';
   x: number;
   y: number;
@@ -139,15 +145,22 @@ export interface TankSyncedPowerUp {
 }
 
 export interface TankBattleSyncedState {
+  players?: Record<string, TankSyncedEntity>;
   tanks?: Record<string, TankSyncedEntity>;
   shots?: Record<string, TankSyncedShot[]>;
+  bullets?: Record<string, TankSyncedShot>;
   bots?: Record<string, TankSyncedEntity>;
+  botsInitialized?: boolean;
   botShots?: TankSyncedShot[];
+  bricks?: Record<string, boolean>;
   broken?: Record<string, boolean>;
   powerUps?: TankSyncedPowerUp[];
   claimedPowerUps?: Record<string, string>;
   botHits?: Record<string, number>;
   flagUnlocked?: boolean;
+  countdownStartedAt?: number | null;
+  matchStartedAt?: number | null;
+  roundStartId?: string;
   winnerId?: string | null;
   winnerName?: string | null;
   finished?: boolean;
@@ -265,6 +278,7 @@ export interface MultiplayerRoom {
   mutedChatIds?: string[];
   boardState?: any;
   gameState: any;
+  tankMatch?: TankBattleSyncedState | null;
   currentTurn: string;
   currentTurnUserId?: string;
   scores?: Record<string, number>;
