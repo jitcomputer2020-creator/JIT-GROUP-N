@@ -756,6 +756,9 @@ export function useRoomVoiceChat({
       unsubPeers();
       unsubSignals();
       removeFirestoreVoicePeer(cleanRoomCode, localPeerId).catch(() => {});
+      stopLocalMicStream();
+      setIsMicEnabled(false);
+      setIsConnectingMic(false);
       cleanupAllPeers();
     };
   }, [
@@ -768,6 +771,7 @@ export function useRoomVoiceChat({
     localPlayer.name,
     roomCode,
     sendOfferToPeer,
+    stopLocalMicStream,
   ]);
 
   // Enforce immediate mic shutdown when Host mutes this participant

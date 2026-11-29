@@ -122,6 +122,7 @@ export interface TankSyncedEntity {
   rapidUntil?: number;
   speedUntil?: number;
   lastSeen?: number;
+  laneIndex?: number;
   updatedAt?: number;
   updatedAtMs: number;
 }
@@ -167,6 +168,8 @@ export interface TankBattleSyncedState {
   winnerId?: string | null;
   winnerName?: string | null;
   finished?: boolean;
+  matchRewardClaimed?: boolean;
+  matchRewardClaimedBy?: Record<string, boolean>;
   _startId?: string;
   moveId?: string;
   moveSeq?: number;

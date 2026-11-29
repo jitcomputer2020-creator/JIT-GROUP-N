@@ -4378,10 +4378,10 @@ function buildInitialGameStateForGame(
 
 export function buildDefaultTankBotsMap(nowMs = Date.now()): Record<string, any> {
   const botSpawns = [
-    { id: 'bot_1', name: 'Vanguard Bot 1', x: 280, y: 240 },
-    { id: 'bot_2', name: 'Vanguard Bot 2', x: 560, y: 340 },
-    { id: 'bot_3', name: 'Vanguard Bot 3', x: 1040, y: 340 },
-    { id: 'bot_4', name: 'Vanguard Bot 4', x: 1320, y: 240 },
+    { id: 'bot_1', name: 'Vanguard Bot 1', x: 240, y: 240, laneIndex: 0 },
+    { id: 'bot_2', name: 'Vanguard Bot 2', x: 590, y: 340, laneIndex: 1 },
+    { id: 'bot_3', name: 'Vanguard Bot 3', x: 1010, y: 340, laneIndex: 2 },
+    { id: 'bot_4', name: 'Vanguard Bot 4', x: 1360, y: 240, laneIndex: 3 },
   ];
   const botsMap: Record<string, any> = {};
   botSpawns.forEach((sp) => {
@@ -4390,6 +4390,7 @@ export function buildDefaultTankBotsMap(nowMs = Date.now()): Record<string, any>
       name: sp.name,
       isBot: true,
       team: 'north',
+      laneIndex: sp.laneIndex,
       x: sp.x,
       y: sp.y,
       vx: 0,
@@ -4481,6 +4482,8 @@ export function buildInitialTankMatchState(
     winnerId: null,
     winnerName: null,
     finished: false,
+    matchRewardClaimed: false,
+    matchRewardClaimedBy: {},
     updatedAt: nowMs,
     updatedAtMs: nowMs,
   };
@@ -4707,6 +4710,7 @@ export async function pushFirestoreTankSlice(
     newlyBrokenTiles?: string[];
     claimedPowerUpId?: string;
     botHits?: Record<string, number>;
+    stalePlayerKeys?: string[];
     hostWorld?: {
       bots?: Record<string, any> | Array<Record<string, any>>;
       botsInitialized?: boolean;
@@ -4719,6 +4723,7 @@ export async function pushFirestoreTankSlice(
     winnerId?: string | null;
     winnerName?: string | null;
     finished?: boolean;
+    matchRewardClaimed?: boolean;
   }
 ): Promise<void> {
   const cleanCode = normalizeRoomId(roomCode);
@@ -4866,6 +4871,24 @@ export async function pushFirestoreTankSlice(
       patch['tankMatch.countdownStartedAt'] = params.hostWorld.countdownStartedAt;
       patch['tankMatch.matchStartedAt'] = startedAt;
     }
+  }
+  if (params.stalePlayerKeys && params.stalePlayerKeys.length > 0) {
+    for (const staleKey of params.stalePlayerKeys.slice(0, 6)) {
+      const cleanStale = String(staleKey || '').replace(/[^A-Za-z0-9_-]/g, '');
+      if (cleanStale && cleanStale !== safeActorKey) {
+        patch[`tankBattle.players.${cleanStale}`] = deleteField();
+        patch[`tankBattle.tanks.${cleanStale}`] = deleteField();
+        patch[`tankMatch.players.${cleanStale}`] = deleteField();
+        patch[`tankMatch.tanks.${cleanStale}`] = deleteField();
+        patch[`boardState.tanks.${cleanStale}`] = deleteField();
+      }
+    }
+  }
+  if (params.matchRewardClaimed) {
+    patch['tankBattle.matchRewardClaimed'] = true;
+    patch[`tankBattle.matchRewardClaimedBy.${safeActorKey}`] = true;
+    patch['tankMatch.matchRewardClaimed'] = true;
+    patch[`tankMatch.matchRewardClaimedBy.${safeActorKey}`] = true;
   }
   if (params.finished) {
     patch['boardState.finished'] = true;
