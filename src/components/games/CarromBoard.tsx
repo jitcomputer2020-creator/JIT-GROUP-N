@@ -21,6 +21,7 @@ import {
   CarromSyncedCoin,
 } from '../../types/multiplayer';
 import { soundFx } from '../../utils/soundFx';
+import { isSameUserId } from '../../lib/firebase';
 import { Target, RotateCcw, Sparkles, MoveHorizontal } from 'lucide-react';
 
 interface Coin extends CarromSyncedCoin {
@@ -210,16 +211,16 @@ export const CarromBoard: React.FC<CarromBoardProps> = ({
 
   const isMultiplayer = Boolean(currentRoom) || gameMode !== 'ai';
   const p1Id = currentRoom
-    ? currentRoom.players[0]?.id || currentRoom.player1Id || currentRoom.hostId || ''
-    : activePlayerId;
+    ? currentRoom.hostId || currentRoom.players[0]?.id || currentRoom.player1Id || ''
+    : activePlayerId || '';
   const p2Id = currentRoom
-    ? currentRoom.players[1]?.id || currentRoom.player2Id || ''
+    ? currentRoom.guestId || currentRoom.players[1]?.id || currentRoom.player2Id || ''
     : '';
 
   const mySide: 'player' | 'opponent' =
     !isMultiplayer || !currentRoom
       ? 'player'
-      : p1Id === activePlayerId
+      : isSameUserId(p1Id, activePlayerId)
       ? 'player'
       : 'opponent';
 
@@ -227,15 +228,14 @@ export const CarromBoard: React.FC<CarromBoardProps> = ({
     !currentRoom ||
       currentRoom.isOpenGroup ||
       currentRoom.guest?.id ||
+      currentRoom.guestId ||
       currentRoom.player2Id ||
       currentRoom.players.length >= 2
   );
 
-  const expectedTurnActorId = !currentRoom
-    ? activePlayerId
-    : turn === 'player'
-    ? p1Id
-    : p2Id;
+  const roomCurrentTurn = currentRoom
+    ? currentRoom.currentTurn || currentRoom.currentTurnUserId || p1Id || ''
+    : '';
 
   const isAuthorizedMultiplayerActor = (() => {
     if (!currentRoom && gameMode === 'ai') return turn === 'player';
@@ -244,15 +244,22 @@ export const CarromBoard: React.FC<CarromBoardProps> = ({
     if (!hasFriendJoined) return false;
     if (currentRoom.status === 'finished') return false;
     if (currentRoom.status === 'waiting' && !currentRoom.isOpenGroup) return false;
-    if (turn !== mySide) return false;
-    const roomTurn =
-      currentRoom.currentTurnUserId || currentRoom.currentTurn || expectedTurnActorId || '';
-    if (roomTurn !== activePlayerId || expectedTurnActorId !== activePlayerId) return false;
-    return true;
+    if (!roomCurrentTurn) return false;
+    return isSameUserId(activePlayerId, roomCurrentTurn);
   })();
 
   const isAuthorizedRef = useRef(isAuthorizedMultiplayerActor);
   isAuthorizedRef.current = isAuthorizedMultiplayerActor;
+  const executeStrikeRef = useRef<
+    ((
+      strikeX: number,
+      strikeAngleDeg: number,
+      strikePower: number,
+      activeSide: 'player' | 'opponent',
+      isAiShot?: boolean,
+      isRemotePlayback?: boolean
+    ) => void) | null
+  >(null);
 
   const drawBoard = useCallback(() => {
     const canvas = canvasRef.current;
@@ -607,6 +614,31 @@ export const CarromBoard: React.FC<CarromBoardProps> = ({
     drawBoardRef.current();
   }, [currentRoom?.roomCode, gameMode]);
 
+  // Keep local Carrom turn side aligned with Firestore currentTurn whenever not simulating
+  useEffect(() => {
+    if (!currentRoom || !isMultiplayer) return;
+    const resolvedRoomTurn = currentRoom.currentTurn || currentRoom.currentTurnUserId || p1Id;
+    if (!resolvedRoomTurn) return;
+    const expectedSide: 'player' | 'opponent' =
+      p2Id && isSameUserId(resolvedRoomTurn, p2Id) ? 'opponent' : 'player';
+    if (!isSimulatingRef.current && turnRef.current !== expectedSide) {
+      setTurn(expectedSide);
+      turnRef.current = expectedSide;
+      const nextSy = expectedSide === 'player' ? BASELINE_Y_PLAYER : BASELINE_Y_AI;
+      strikerRef.current.y = nextSy;
+      strikerRef.current.x = findSafeStrikerX(strikerRef.current.x, nextSy, coinsRef.current);
+      setStrikerX(strikerRef.current.x);
+      drawBoardRef.current();
+    }
+  }, [
+    currentRoom?.currentTurn,
+    currentRoom?.currentTurnUserId,
+    currentRoom?.roomCode,
+    isMultiplayer,
+    p1Id,
+    p2Id,
+  ]);
+
   const applyCarromSnapshotState = useCallback(
     (incoming: CarromSyncedState) => {
       if (!incoming) return;
@@ -616,11 +648,43 @@ export const CarromBoard: React.FC<CarromBoardProps> = ({
       if (incoming.moveId) {
         lastAppliedMoveIdRef.current = incoming.moveId;
       }
+
+      // Live opponent shot playback: animate the exact strike parameters immediately on opponent screen
+      if (
+        incoming.phase === 'shooting' &&
+        incoming.shotParams &&
+        !isSameUserId(incoming.byPlayerId, activePlayerId)
+      ) {
+        if (Array.isArray(incoming.coins) && incoming.coins.length > 0) {
+          coinsRef.current = incoming.coins.map((c) => ({
+            ...c,
+            vx: 0,
+            vy: 0,
+          }));
+        }
+        if (incoming.scores) {
+          setScores(incoming.scores);
+        }
+        setAimAngle(incoming.shotParams.angle);
+        setPower(incoming.shotParams.power);
+        setStrikerX(incoming.shotParams.x);
+        executeStrikeRef.current?.(
+          incoming.shotParams.x,
+          incoming.shotParams.angle,
+          incoming.shotParams.power,
+          incoming.shotParams.side,
+          false,
+          true
+        );
+        return;
+      }
+
       if (animRef.current) {
         cancelAnimationFrame(animRef.current);
         animRef.current = null;
       }
       setIsSimulating(false);
+      isSimulatingRef.current = false;
       setIsPullingBack(false);
 
       if (Array.isArray(incoming.coins) && incoming.coins.length > 0) {
@@ -629,12 +693,21 @@ export const CarromBoard: React.FC<CarromBoardProps> = ({
           vx: 0,
           vy: 0,
         }));
-      } else {
+      } else if (
+        (typeof incoming.moveId === 'string' && incoming.moveId.startsWith('carrom_reset_')) ||
+        coinsRef.current.length === 0
+      ) {
         coinsRef.current = createInitialCoins();
       }
 
-      const syncedTurn = incoming.turn === 'opponent' ? 'opponent' : 'player';
+      const syncedTurn: 'player' | 'opponent' =
+        incoming.currentTurn && p2Id && isSameUserId(incoming.currentTurn, p2Id)
+          ? 'opponent'
+          : incoming.turn === 'opponent'
+          ? 'opponent'
+          : 'player';
       setTurn(syncedTurn);
+      turnRef.current = syncedTurn;
       if (incoming.scores) {
         setScores(incoming.scores);
       }
@@ -653,7 +726,7 @@ export const CarromBoard: React.FC<CarromBoardProps> = ({
       if (isNowFinished && !wasFinished && currentRoomRef.current && gameModeRef.current !== 'ai') {
         const finalScores = incoming.scores || scoresRef.current;
         const finishSig = `${currentRoomRef.current.roomCode}:${finalScores.player}:${finalScores.opponent}:${incoming.winnerMsg || ''}`;
-        if (lastAwardedFinishRef.current !== finishSig && incoming.byPlayerId !== activePlayerId) {
+        if (lastAwardedFinishRef.current !== finishSig && !isSameUserId(incoming.byPlayerId, activePlayerId)) {
           lastAwardedFinishRef.current = finishSig;
           const p1Won = finalScores.player >= finalScores.opponent;
           const didMySideWin = mySide === 'player' ? p1Won : !p1Won;
@@ -696,7 +769,7 @@ export const CarromBoard: React.FC<CarromBoardProps> = ({
       setStrikerX(safeX);
       drawBoardRef.current();
     },
-    [activePlayerId, mySide, onMatchFinish]
+    [activePlayerId, mySide, onMatchFinish, p2Id]
   );
 
   // Hydrate board state from parent syncedState (GamesView maintains the single room onSnapshot)
@@ -710,18 +783,27 @@ export const CarromBoard: React.FC<CarromBoardProps> = ({
       strikeX: number,
       strikeAngleDeg: number,
       strikePower: number,
-      activeSide: 'player' | 'opponent',
-      isAiShot = false
+      activeSideInput: 'player' | 'opponent',
+      isAiShot = false,
+      isRemotePlayback = false
     ) => {
-      if (isSimulatingRef.current || finishedRef.current) return;
+      if (finishedRef.current && !isRemotePlayback) return;
+      if (!isRemotePlayback && isSimulatingRef.current) return;
+      if (isRemotePlayback && animRef.current) {
+        cancelAnimationFrame(animRef.current);
+        animRef.current = null;
+      }
+
       const room = currentRoomRef.current;
       const mode = gameModeRef.current;
 
-      if (room && mode !== 'ai' && !isAiShot) {
-        if (!isAuthorizedRef.current || activeSide !== mySide) {
+      let activeSide = activeSideInput;
+      if (room && mode !== 'ai' && !isAiShot && !isRemotePlayback) {
+        if (!isAuthorizedRef.current) {
           soundFx.playError();
           return;
         }
+        activeSide = mySide;
       } else if (mode === 'ai' && activeSide === 'player' && isAiShot) {
         return;
       }
@@ -735,9 +817,57 @@ export const CarromBoard: React.FC<CarromBoardProps> = ({
 
       const st = strikerRef.current;
       const activeBaselineY = activeSide === 'player' ? BASELINE_Y_PLAYER : BASELINE_Y_AI;
-      st.x = findSafeStrikerX(strikeX, activeBaselineY, coinsRef.current);
+      const safeStartX = findSafeStrikerX(strikeX, activeBaselineY, coinsRef.current);
+      st.x = safeStartX;
       st.y = activeBaselineY;
       st.pocketed = false;
+
+      // Immediately write the active shot to Firebase so opponent sees striker position/angle/power live
+      if (room && mode !== 'ai' && !isRemotePlayback && onSyncMove) {
+        const roomP1 = room.hostId || room.players[0]?.id || room.player1Id || '';
+        const roomP2 = room.guestId || room.players[1]?.id || room.player2Id || '';
+        const currentTurnActorId = activeSide === 'player' ? roomP1 : roomP2;
+        const actorForMove =
+          isAiShot && room.isBotMatch && roomP2
+            ? roomP2
+            : activePlayerId || currentTurnActorId;
+        const shotTimestamp = Date.now();
+        const shotMoveId = `carrom_shot_${actorForMove}_${shotTimestamp}_${Math.random().toString(36).slice(2, 6)}`;
+        lastAppliedMoveIdRef.current = shotMoveId;
+        const preShotCoins: CarromSyncedCoin[] = coinsRef.current.map((c) => ({
+          id: c.id,
+          x: Math.round(c.x * 100) / 100,
+          y: Math.round(c.y * 100) / 100,
+          r: c.r,
+          type: c.type,
+          pocketed: c.pocketed,
+        }));
+        onSyncMove(
+          {
+            coins: preShotCoins,
+            striker: { x: Math.round(safeStartX), angle: strikeAngleDeg, power: strikePower },
+            turn: activeSide,
+            currentTurn: currentTurnActorId,
+            scores: scoresRef.current,
+            statusLog: statusLogRef.current,
+            winnerMsg: null,
+            finished: false,
+            phase: 'shooting',
+            shotParams: {
+              x: Math.round(safeStartX),
+              angle: strikeAngleDeg,
+              power: strikePower,
+              side: activeSide,
+              timestamp: shotTimestamp,
+            },
+            timestamp: shotTimestamp,
+            moveId: shotMoveId,
+            byPlayerId: actorForMove,
+          },
+          currentTurnActorId,
+          'playing'
+        );
+      }
 
       const rad = ((activeSide === 'player' ? -90 : 90) + strikeAngleDeg) * (Math.PI / 180);
       const speed = 4.2 + (clamp(strikePower, 20, 100) / 100) * 12.2;
@@ -950,14 +1080,19 @@ export const CarromBoard: React.FC<CarromBoardProps> = ({
         turnRef.current = nextSide;
         drawBoardRef.current();
 
-        // Broadcast full Carrom board & turn state to Firestore room
+        // Broadcast settled Carrom board & switched turn state to Firestore room (unless remote playback)
         const activeRoom = currentRoomRef.current;
-        if (activeRoom && gameModeRef.current !== 'ai' && onSyncMove) {
+        if (!isRemotePlayback && activeRoom && gameModeRef.current !== 'ai' && onSyncMove) {
           const roomP1 =
-            activeRoom.players[0]?.id || activeRoom.player1Id || activeRoom.hostId || '';
-          const roomP2 = activeRoom.players[1]?.id || activeRoom.player2Id || '';
+            activeRoom.hostId || activeRoom.players[0]?.id || activeRoom.player1Id || '';
+          const roomP2 =
+            activeRoom.guestId || activeRoom.players[1]?.id || activeRoom.player2Id || '';
           const nextTurnActorId = nextSide === 'player' ? roomP1 : roomP2;
-          const actorForMove = isAiShot && activeRoom.isBotMatch && roomP2 ? roomP2 : activePlayerId;
+          const actorForMove =
+            isAiShot && activeRoom.isBotMatch && roomP2 ? roomP2 : activePlayerId;
+          const settleTimestamp = Date.now();
+          const settleMoveId = `carrom_settle_${actorForMove}_${settleTimestamp}_${Math.random().toString(36).slice(2, 6)}`;
+          lastAppliedMoveIdRef.current = settleMoveId;
           const serializedCoins: CarromSyncedCoin[] = coinsRef.current.map((c) => ({
             id: c.id,
             x: Math.round(c.x * 100) / 100,
@@ -976,6 +1111,9 @@ export const CarromBoard: React.FC<CarromBoardProps> = ({
               statusLog: nextLogs,
               winnerMsg: computedWinnerMsg,
               finished: finishedRef.current,
+              phase: 'settled',
+              timestamp: settleTimestamp,
+              moveId: settleMoveId,
               byPlayerId: actorForMove,
             },
             nextTurnActorId,
@@ -1036,6 +1174,8 @@ export const CarromBoard: React.FC<CarromBoardProps> = ({
     [aiDifficulty, activePlayerId, mySide, onMatchFinish, onSyncMove]
   );
 
+  executeStrikeRef.current = executeStrike;
+
   // Automated 1.5-second Demo Challenger shot when playing in Random Play `isBotMatch`
   useEffect(() => {
     const room = currentRoom;
@@ -1049,9 +1189,9 @@ export const CarromBoard: React.FC<CarromBoardProps> = ({
     ) {
       return;
     }
-    const roomP1 = room.players[0]?.id || room.player1Id || room.hostId || '';
-    const roomP2 = room.players[1]?.id || room.player2Id || '';
-    if (!roomP1 || roomP1 !== activePlayerId || !roomP2.startsWith('bot_demo_')) {
+    const roomP1 = room.hostId || room.players[0]?.id || room.player1Id || '';
+    const roomP2 = room.guestId || room.players[1]?.id || room.player2Id || '';
+    if (!roomP1 || !isSameUserId(roomP1, activePlayerId) || !roomP2.startsWith('bot_demo_')) {
       return;
     }
 
@@ -1325,23 +1465,46 @@ export const CarromBoard: React.FC<CarromBoardProps> = ({
       ? turn === 'opponent'
       : Boolean(currentRoom) && !isAuthorizedMultiplayerActor);
 
+  const p1DisplayName = currentRoom?.host?.name || currentRoom?.players[0]?.name || currentRoom?.player1Name || 'Player 1';
+  const p2DisplayName = currentRoom?.guest?.name || currentRoom?.players[1]?.name || currentRoom?.player2Name || 'Opponent';
+  const activeTurnOwnerName =
+    roomCurrentTurn && p2Id && isSameUserId(roomCurrentTurn, p2Id) ? p2DisplayName : p1DisplayName;
+  const opponentTurnName = mySide === 'player' ? p2DisplayName : p1DisplayName;
+
   return (
     <div className="max-w-md mx-auto flex flex-col items-center">
+      {/* Top Turn Indicator */}
+      <div className="w-full mb-2.5 flex items-center justify-center">
+        {winnerMsg ? (
+          <span className="px-3.5 py-1 rounded-full text-xs font-bold bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-700">
+            Match Complete
+          </span>
+        ) : currentRoom && !hasFriendJoined ? (
+          <span className="px-3.5 py-1 rounded-full text-xs font-bold bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800">
+            Waiting for Friend to Join...
+          </span>
+        ) : (gameMode === 'ai' && !currentRoom ? turn === 'player' : isAuthorizedMultiplayerActor) ? (
+          <span className="px-4 py-1 rounded-full text-xs font-black bg-emerald-600 text-white shadow-sm ring-2 ring-emerald-300/60 dark:ring-emerald-700/60">
+            Your Turn
+          </span>
+        ) : (
+          <span className="px-4 py-1 rounded-full text-xs font-bold bg-amber-100 dark:bg-amber-950/50 text-amber-800 dark:text-amber-200 border border-amber-300 dark:border-amber-700">
+            {gameMode === 'ai' && !currentRoom
+              ? "AI Bot's Turn"
+              : `${activeTurnOwnerName || opponentTurnName}'s Turn`}
+          </span>
+        )}
+      </div>
+
       <div className="flex items-center justify-between w-full mb-3 text-xs font-bold px-2 gap-2">
         <span className={turn === 'player' ? 'text-blue-600 dark:text-blue-400' : 'text-slate-500'}>
-          {currentRoom
-            ? `${currentRoom.host?.name || currentRoom.players[0]?.name || 'P1'} (White)`
-            : 'You (White)'}
-          : {scores.player} pts
+          {currentRoom ? `${p1DisplayName} (White)` : 'You (White)'}: {scores.player} pts
         </span>
         <span className="text-[11px] text-amber-600 dark:text-amber-400 font-semibold shrink-0">
           {scores.queenHolder ? `Queen: ${scores.queenHolder}` : 'Queen: +30'}
         </span>
         <span className={turn === 'opponent' ? 'text-purple-600 dark:text-purple-400' : 'text-slate-500'}>
-          {gameMode === 'ai' && !currentRoom
-            ? 'AI (Black)'
-            : `${currentRoom?.guest?.name || currentRoom?.players[1]?.name || 'Waiting...'} (Black)`}
-          : {scores.opponent} pts
+          {gameMode === 'ai' && !currentRoom ? 'AI (Black)' : `${p2DisplayName} (Black)`}: {scores.opponent} pts
         </span>
       </div>
 
@@ -1440,7 +1603,7 @@ export const CarromBoard: React.FC<CarromBoardProps> = ({
           <button
             type="button"
             disabled={isPlayerBlocked}
-            onClick={() => executeStrike(strikerX, aimAngle, power, turn)}
+            onClick={() => executeStrike(strikerX, aimAngle, power, mySide)}
             className="flex-1 py-2.5 bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold shadow-md transition-colors flex items-center justify-center gap-2 min-h-[44px]"
           >
             <Target className="w-4 h-4" />
@@ -1452,11 +1615,7 @@ export const CarromBoard: React.FC<CarromBoardProps> = ({
                 : currentRoom && !hasFriendJoined
                 ? 'Waiting for Friend to Join...'
                 : currentRoom && !isAuthorizedMultiplayerActor
-                ? `Waiting for ${
-                    (turn === 'player'
-                      ? currentRoom.players[0]?.name
-                      : currentRoom.players[1]?.name) || 'Opponent'
-                  }'s turn...`
+                ? `${activeTurnOwnerName || opponentTurnName}'s Turn`
                 : 'Strike Striker'}
             </span>
           </button>

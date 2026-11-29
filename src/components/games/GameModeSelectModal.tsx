@@ -83,7 +83,7 @@ export const GameModeSelectModal: React.FC<GameModeSelectModalProps> = ({
     if (gameId === 'truth_dare') {
       setSelectedTab('open_group');
       setSeatLimit(6);
-    } else if (gameId === 'ludo') {
+    } else if (gameId === 'ludo' || gameId === 'tank_battle') {
       setSeatLimit(4);
     } else {
       setSeatLimit(2);

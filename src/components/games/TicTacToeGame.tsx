@@ -10,7 +10,7 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { doc, onSnapshot, updateDoc, serverTimestamp } from 'firebase/firestore';
 import { Bot, RotateCcw, Sparkles, Users, Loader2 } from 'lucide-react';
-import { db, auth, COL, handleFirestoreError, OperationType } from '../../lib/firebase';
+import { db, auth, COL, handleFirestoreError, OperationType, isSameUserId } from '../../lib/firebase';
 import { GameId } from '../../types';
 import { AIDifficulty, GameMode, RoomParticipantInfo } from '../../types/multiplayer';
 import { checkTicTacToeWinner, getTicTacToeAIMove } from '../../services/gameAIEngine';
@@ -85,7 +85,7 @@ function extractParticipantsFromSnapshot(data: Record<string, any>): {
     data.host?.name || data.player1Name || parsedPlayers[0]?.name || 'Player 1'
   );
   const guestId = String(
-    data.guest?.id || data.player2Id || data.player2 || parsedPlayers[1]?.id || ''
+    data.guest?.id || data.guestId || data.player2Id || data.player2 || parsedPlayers[1]?.id || ''
   );
   const guestName = String(
     data.guest?.name || data.player2Name || parsedPlayers[1]?.name || ''
@@ -209,7 +209,7 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
           const { host, guest } = extractParticipantsFromSnapshot(data);
           const nextBoard = extractBoardFromSnapshot(data.boardState, data.gameState);
           const nextTurn = String(
-            data.currentTurnUserId || data.currentTurn || host?.id || ''
+            data.currentTurn || data.currentTurnUserId || host?.id || ''
           );
           const nextScores = extractScoresFromSnapshot(data, host?.id || '', guest?.id || '');
 
@@ -261,7 +261,7 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
   const actorId = localPlayerId;
   const p1Id = hostInfo?.id || '';
   const p2Id = guestInfo?.id || '';
-  const isPlayer1 = Boolean(isMultiplayer && p1Id && actorId === p1Id);
+  const isPlayer1 = Boolean(isMultiplayer && p1Id && isSameUserId(actorId, p1Id));
   const mySymbol: 'X' | 'O' = isPlayer1 ? 'X' : 'O';
   const roomStatus = String(roomData?.status || 'waiting');
   const hasGuestJoined = Boolean(p2Id);
@@ -269,7 +269,7 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
     isMultiplayer && (!roomData || !hasGuestJoined || roomStatus === 'waiting')
   );
   const resolvedTurnUserId =
-    currentTurn || String(roomData?.currentTurnUserId || roomData?.currentTurn || p1Id || '');
+    currentTurn || String(roomData?.currentTurn || roomData?.currentTurnUserId || p1Id || '');
   const isMyMultiplayerTurn = Boolean(
     isMultiplayer &&
       roomData &&
@@ -279,9 +279,9 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
       !winner &&
       actorId &&
       resolvedTurnUserId &&
-      actorId === resolvedTurnUserId
+      isSameUserId(actorId, resolvedTurnUserId)
   );
-  const isXTurn = isMultiplayer ? resolvedTurnUserId === p1Id : aiIsXNext;
+  const isXTurn = isMultiplayer ? isSameUserId(resolvedTurnUserId, p1Id) : aiIsXNext;
 
   const hostDisplayName = hostInfo?.name || 'Player 1';
   const guestDisplayName = guestInfo?.name || 'Waiting...';
@@ -335,7 +335,7 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
       winner ||
       roomStatus === 'finished' ||
       roomStatus === 'waiting' ||
-      resolvedTurnUserId !== p2Id
+      !isSameUserId(resolvedTurnUserId, p2Id)
     ) {
       return;
     }
@@ -360,21 +360,29 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
         nextWinner === 'X' ? p1Id : nextWinner === 'O' ? p2Id : null;
       const nextIsDraw = nextWinner === 'draw';
       const nextTurn = nextWinner ? (nextWinnerId || '') : p1Id;
+      const botMoveId = `ttt_${p2Id}_${Date.now()}`;
+      const botTimestamp = Date.now();
 
       soundFx.playMove();
       isWritingRef.current = true;
       try {
         const roomRef = doc(db, COL.gameRooms, roomId);
         await updateDoc(roomRef, {
+          hostId: p1Id,
+          guestId: p2Id || null,
           boardState: {
             board: nextBoard,
             scores: nextPairScores,
             result: nextWinner || null,
+            moveId: botMoveId,
+            timestamp: botTimestamp,
           },
           gameStateJson: JSON.stringify({
             board: nextBoard,
             scores: nextPairScores,
             byPlayerId: p2Id,
+            moveId: botMoveId,
+            timestamp: botTimestamp,
           }),
           currentTurn: nextTurn,
           currentTurnUserId: nextTurn,
@@ -385,10 +393,11 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
           moveAction: 'TTT_MOVE',
           lastMove: {
             action: 'TTT_MOVE',
+            moveId: botMoveId,
             byPlayerId: p2Id,
             byAuthUid: auth.currentUser?.uid || null,
             summary: `O -> cell ${moveIdx + 1}`,
-            timestampMs: Date.now(),
+            timestampMs: botTimestamp,
           },
           lastUpdated: serverTimestamp(),
           updatedAt: serverTimestamp(),
@@ -449,10 +458,10 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
         }
         if (boardState[index] || winner) return;
 
-        // Mandatory Turn Verification against canonical user IDs
+        // Mandatory Turn Verification against normalized user IDs
         const activeTurnUid =
-          currentTurn || String(roomData.currentTurnUserId || roomData.currentTurn || '');
-        if (!actorId || actorId !== activeTurnUid) {
+          currentTurn || String(roomData.currentTurn || roomData.currentTurnUserId || '');
+        if (!actorId || !isSameUserId(actorId, activeTurnUid)) {
           soundFx.playError();
           return;
         }
@@ -460,7 +469,7 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
         const nextBoard = [...boardState];
         nextBoard[index] = mySymbol;
 
-        const nextTurn = actorId === p1Id ? p2Id : p1Id;
+        const nextTurn = isSameUserId(actorId, p1Id) ? p2Id : p1Id;
         const { winner: nextWinner } = checkTicTacToeWinner(nextBoard);
         const nextPairScores =
           nextWinner === 'X' || nextWinner === 'O'
@@ -473,6 +482,8 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
         const nextWinnerId =
           nextWinner === 'X' ? p1Id : nextWinner === 'O' ? p2Id : null;
         const nextIsDraw = nextWinner === 'draw';
+        const moveId = `ttt_${actorId}_${Date.now()}`;
+        const nowMs = Date.now();
 
         soundFx.playMove();
         isWritingRef.current = true;
@@ -480,15 +491,21 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
           // Direct Firestore Write ONLY — onSnapshot handles UI updates on both devices
           const roomRef = doc(db, COL.gameRooms, roomId);
           await updateDoc(roomRef, {
+            hostId: p1Id,
+            guestId: p2Id || null,
             boardState: {
               board: nextBoard,
               scores: nextPairScores,
               result: nextWinner || null,
+              moveId,
+              timestamp: nowMs,
             },
             gameStateJson: JSON.stringify({
               board: nextBoard,
               scores: nextPairScores,
               byPlayerId: actorId,
+              moveId,
+              timestamp: nowMs,
             }),
             currentTurn: nextTurn,
             currentTurnUserId: nextTurn,
@@ -499,10 +516,11 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
             moveAction: 'TTT_MOVE',
             lastMove: {
               action: 'TTT_MOVE',
+              moveId,
               byPlayerId: actorId,
               byAuthUid: auth.currentUser?.uid || null,
               summary: `${mySymbol} -> cell ${index + 1}`,
-              timestampMs: Date.now(),
+              timestampMs: nowMs,
             },
             lastUpdated: serverTimestamp(),
             updatedAt: serverTimestamp(),
@@ -634,16 +652,24 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
       const emptyBoard = Array<CellValue>(9).fill(null);
       try {
         const roomRef = doc(db, COL.gameRooms, roomId);
+        const rematchMoveId = `ttt_rematch_${Date.now()}`;
+        const nowMs = Date.now();
         await updateDoc(roomRef, {
+          hostId: p1Id,
+          guestId: p2Id || null,
           boardState: {
             board: emptyBoard,
             scores,
             result: null,
+            moveId: rematchMoveId,
+            timestamp: nowMs,
           },
           gameStateJson: JSON.stringify({
             board: emptyBoard,
             scores,
             byPlayerId: actorId,
+            moveId: rematchMoveId,
+            timestamp: nowMs,
           }),
           currentTurn: firstTurn,
           currentTurnUserId: firstTurn,
@@ -654,10 +680,11 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
           moveAction: 'REMATCH',
           lastMove: {
             action: 'REMATCH',
+            moveId: rematchMoveId,
             byPlayerId: actorId,
             byAuthUid: auth.currentUser?.uid || null,
             summary: 'TicTacToe rematch started',
-            timestampMs: Date.now(),
+            timestampMs: nowMs,
           },
           lastUpdated: serverTimestamp(),
           updatedAt: serverTimestamp(),
@@ -721,7 +748,15 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
         <span className={`truncate ${isXTurn && !winner ? 'text-blue-600' : 'text-slate-400'}`}>
           {isMultiplayer ? `${hostDisplayName} (X)` : 'You (X)'}: {activeScores.X}
         </span>
-        <span className="text-slate-400 text-[11px] shrink-0">
+        <span
+          className={`px-2.5 py-1 rounded-xl text-[11px] font-extrabold shrink-0 transition-colors ${
+            isMultiplayer && !winner && !isWaitingForFriend
+              ? isMyMultiplayerTurn
+                ? 'bg-emerald-500 text-white shadow-sm'
+                : 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-300/60 dark:border-amber-800'
+              : 'text-slate-400'
+          }`}
+        >
           {!isMultiplayer && aiThinking
             ? 'AI thinking...'
             : winner
@@ -730,8 +765,8 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
             ? isWaitingForFriend
               ? 'Waiting...'
               : isMyMultiplayerTurn
-              ? `Your Turn (${mySymbol})`
-              : `Waiting for ${isXTurn ? hostDisplayName.split(' ')[0] : guestDisplayName.split(' ')[0]}'s turn...`
+              ? 'Your Turn'
+              : `${(isXTurn ? hostDisplayName : guestDisplayName).split(' ')[0]}'s Turn`
             : isXTurn
             ? 'X Turn'
             : 'O Turn'}

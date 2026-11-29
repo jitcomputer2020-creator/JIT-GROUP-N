@@ -45,7 +45,8 @@ export const MatchmakingQueueModal: React.FC<MatchmakingQueueModalProps> = ({
   const gameMeta = APP_CONFIG.games.find((g) => g.id === gameId);
   const mins = String(Math.floor(elapsedSeconds / 60)).padStart(2, '0');
   const secs = String(elapsedSeconds % 60).padStart(2, '0');
-  const remainingAutoBotSeconds = Math.max(0, 15 - elapsedSeconds);
+  const autoBotWaitSeconds = gameId === 'tank_battle' ? 5 : 15;
+  const remainingAutoBotSeconds = Math.max(0, autoBotWaitSeconds - elapsedSeconds);
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/75 animate-in fade-in">

@@ -216,5 +216,32 @@ export const GameLogo: React.FC<GameLogoProps> = ({ gameId, size = 'md', classNa
           </svg>
         </div>
       );
+
+    case 'tank_battle':
+      return (
+        <div className={`${dims} ${className} rounded-2xl overflow-hidden shadow-sm border border-emerald-400/50 shrink-0`}>
+          <svg viewBox="0 0 64 64" className="w-full h-full" aria-hidden="true">
+            <defs>
+              <linearGradient id="tankBg" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stopColor="#064E3B" />
+                <stop offset="100%" stopColor="#0F172A" />
+              </linearGradient>
+            </defs>
+            <rect width="64" height="64" rx="14" fill="url(#tankBg)" />
+            {/* Capture Flag at Top-Right */}
+            <line x1="47" y1="11" x2="47" y2="27" stroke="#F8FAFC" strokeWidth="2.2" strokeLinecap="round" />
+            <polygon points="48,11 58,15 48,19" fill="#F59E0B" />
+            {/* Tank Treads */}
+            <rect x="14" y="24" width="7" height="28" rx="3" fill="#334155" stroke="#64748B" strokeWidth="1.2" />
+            <rect x="37" y="24" width="7" height="28" rx="3" fill="#334155" stroke="#64748B" strokeWidth="1.2" />
+            {/* Tank Hull */}
+            <rect x="19" y="26" width="20" height="24" rx="5" fill="#10B981" stroke="#A7F3D0" strokeWidth="1.5" />
+            {/* Tank Turret & Cannon */}
+            <rect x="27" y="13" width="4" height="19" rx="2" fill="#E2E8F0" />
+            <circle cx="29" cy="37" r="7.5" fill="#047857" stroke="#D1FAE5" strokeWidth="1.8" />
+            <circle cx="29" cy="37" r="2.8" fill="#FDE047" />
+          </svg>
+        </div>
+      );
   }
 };

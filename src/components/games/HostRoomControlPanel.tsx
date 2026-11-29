@@ -60,7 +60,7 @@ export const HostRoomControlPanel: React.FC<HostRoomControlPanelProps> = ({
   const seatLimit = useMemo(() => {
     if (!room) return 2;
     if (room.isOpenGroup) {
-      return Math.max(2, Math.min(8, room.activeSeatLimit || (room.gameId === 'truth_dare' ? 6 : room.gameId === 'ludo' ? 4 : 2)));
+      return Math.max(2, Math.min(8, room.activeSeatLimit || (room.gameId === 'truth_dare' ? 6 : room.gameId === 'ludo' || room.gameId === 'tank_battle' ? 4 : 2)));
     }
     return Math.max(2, room.maxPlayers || 2);
   }, [room]);

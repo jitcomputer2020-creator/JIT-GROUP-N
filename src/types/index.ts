@@ -227,7 +227,7 @@ export interface CallSession {
   durationSeconds?: number;
 }
 
-export type GameId = 'ludo' | 'tictactoe' | 'quiz' | 'chess' | 'snake_ladder' | 'carrom' | 'spin_wheel' | 'truth_dare';
+export type GameId = 'ludo' | 'tictactoe' | 'quiz' | 'chess' | 'snake_ladder' | 'carrom' | 'spin_wheel' | 'truth_dare' | 'tank_battle';
 
 export interface GameMetadata {
   id: GameId;

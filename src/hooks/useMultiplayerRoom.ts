@@ -19,6 +19,7 @@ import {
   pushFirestoreGameMove,
   pushFirestoreQuizAnswer,
   buildUnifiedBoardAndMoveFields,
+  isSameUserId,
 } from '../lib/firebase';
 
 const TURN_VALIDATED_ACTIONS = new Set([
@@ -104,10 +105,16 @@ export function useMultiplayerRoom({
 
     const myId = activePlayerIdRef.current;
     if (!myId) return false;
-    if ((room.waitingPlayers || []).some((p) => p.id === myId)) {
+    if ((room.waitingPlayers || []).some((p) => isSameUserId(p.id, myId))) {
       return false;
     }
-    if (!room.players.some((p) => p.id === myId)) {
+    const isMember =
+      room.players.some((p) => isSameUserId(p.id, myId)) ||
+      isSameUserId(room.hostId, myId) ||
+      isSameUserId(room.guestId, myId) ||
+      isSameUserId(room.player1Id, myId) ||
+      isSameUserId(room.player2Id, myId);
+    if (!isMember) {
       return false;
     }
     if (room.status === 'finished') {
@@ -116,23 +123,29 @@ export function useMultiplayerRoom({
     if (room.status === 'waiting' && !room.isOpenGroup) {
       return false;
     }
-    if (!room.isOpenGroup && !room.guest && !room.player2Id && room.players.length < 2) {
+    if (
+      !room.isOpenGroup &&
+      !room.guest &&
+      !room.guestId &&
+      !room.player2Id &&
+      room.players.length < 2
+    ) {
       return false;
     }
 
     const turnOwnerId =
-      room.currentTurnUserId ||
       room.currentTurn ||
+      room.currentTurnUserId ||
       expectedSeatPlayerId ||
+      room.hostId ||
       room.players[0]?.id ||
       room.player1Id ||
-      room.hostId ||
       '';
     if (!turnOwnerId) return false;
-    if (expectedSeatPlayerId && turnOwnerId !== expectedSeatPlayerId) {
+    if (expectedSeatPlayerId && !isSameUserId(turnOwnerId, expectedSeatPlayerId)) {
       return false;
     }
-    if (turnOwnerId !== myId) {
+    if (!isSameUserId(turnOwnerId, myId)) {
       return false;
     }
 
@@ -193,12 +206,20 @@ export function useMultiplayerRoom({
           ? newGameState.byPlayerId
           : myId);
       const liveFbUid = auth.currentUser?.uid || firebaseAuthUidRef.current || null;
-      const moveId = `${actorId}_${nextSeq}_${Math.random().toString(36).slice(2, 6)}`;
+      const moveId =
+        typeof newGameState?.moveId === 'string' && newGameState.moveId
+          ? newGameState.moveId
+          : `${actorId}_${nextSeq}_${Math.random().toString(36).slice(2, 6)}`;
+      const moveTimestamp =
+        typeof newGameState?.timestamp === 'number' && Number.isFinite(newGameState.timestamp)
+          ? newGameState.timestamp
+          : Date.now();
 
       const stampedState = {
         ...newGameState,
         moveSeq: nextSeq,
         moveId,
+        timestamp: moveTimestamp,
         byPlayerId: actorId,
         ...(liveFbUid ? { byAuthUid: liveFbUid } : {}),
       };

@@ -24,9 +24,11 @@ const ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun1.l.google.com:19302' },
 ];
 
-const VOICE_HIGHPASS_HZ = 130;
-const OUTGOING_LOWPASS_HZ = 4400;
-const INCOMING_LOWPASS_HZ = 4800;
+const VOICE_HIGHPASS_HZ = 120;
+const OUTGOING_LOWPASS_HZ = 6500;
+const INCOMING_LOWPASS_HZ = 6500;
+const SMART_GATE_RMS_THRESHOLD = 0.032;
+const SMART_GATE_HOLD_MS = 240;
 
 function sanitizePeerId(raw: string): string {
   const cleaned = (raw || '').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 72);
@@ -36,6 +38,7 @@ function sanitizePeerId(raw: string): string {
 interface RemoteAudioPipeline {
   streamId: string;
   gainNode: GainNode;
+  analyser: AnalyserNode;
   disconnect: () => void;
 }
 
@@ -52,12 +55,17 @@ export interface RoomVoiceChatState {
   isSpeakerEnabled: boolean;
   isConnectingMic: boolean;
   isSpeaking: boolean;
+  isPushToTalk: boolean;
+  isPttPressed: boolean;
+  isSpeakerDuckingActive: boolean;
   isHostMutedMic: boolean;
   voiceError: string | null;
   voicePeers: FirestoreVoicePeer[];
   connectedAudioCount: number;
   toggleMic: () => Promise<void>;
   toggleSpeaker: () => void;
+  togglePushToTalk: () => void;
+  setPttPressed: (pressed: boolean) => void;
   clearVoiceError: () => void;
 }
 
@@ -72,6 +80,9 @@ export function useRoomVoiceChat({
   const [isSpeakerEnabled, setIsSpeakerEnabled] = useState(true);
   const [isConnectingMic, setIsConnectingMic] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
+  const [isPushToTalk, setIsPushToTalk] = useState(false);
+  const [isPttPressed, setIsPttPressedState] = useState(false);
+  const [isSpeakerDuckingActive, setIsSpeakerDuckingActive] = useState(false);
   const [voiceError, setVoiceError] = useState<string | null>(null);
   const [voicePeers, setVoicePeers] = useState<FirestoreVoicePeer[]>([]);
   const [connectedAudioCount, setConnectedAudioCount] = useState(0);
@@ -79,6 +90,12 @@ export function useRoomVoiceChat({
   const localPeerId = sanitizePeerId(localPlayer.id);
   const isMicRef = useRef(isMicEnabled);
   const isSpeakerRef = useRef(isSpeakerEnabled);
+  const isPushToTalkRef = useRef(isPushToTalk);
+  const isPttPressedRef = useRef(isPttPressed);
+  const isSpeakerDuckingRef = useRef(isSpeakerDuckingActive);
+  const isSpeakingRef = useRef(isSpeaking);
+  const speakerActivityUntilRef = useRef(0);
+  const outgoingGainNodeRef = useRef<GainNode | null>(null);
   const hostMutedVoiceSetRef = useRef<Set<string>>(
     new Set(hostMutedVoiceIds.flatMap((id) => [id, sanitizePeerId(id)]))
   );
@@ -102,6 +119,14 @@ export function useRoomVoiceChat({
   useEffect(() => {
     isMicRef.current = isMicEnabled;
   }, [isMicEnabled]);
+
+  useEffect(() => {
+    isPushToTalkRef.current = isPushToTalk;
+  }, [isPushToTalk]);
+
+  useEffect(() => {
+    isPttPressedRef.current = isPttPressed;
+  }, [isPttPressed]);
 
   const ensureAudioContext = useCallback((): AudioContext | null => {
     if (typeof window === 'undefined') return null;
@@ -198,6 +223,7 @@ export function useRoomVoiceChat({
       window.clearInterval(meterTimerRef.current);
       meterTimerRef.current = null;
     }
+    outgoingGainNodeRef.current = null;
     if (outgoingAudioCleanupRef.current) {
       try {
         outgoingAudioCleanupRef.current();
@@ -210,13 +236,20 @@ export function useRoomVoiceChat({
       outgoingProcessedStreamRef.current.getTracks().forEach((t) => t.stop());
       outgoingProcessedStreamRef.current = null;
     }
-    setIsSpeaking(false);
+    if (isSpeakingRef.current) {
+      isSpeakingRef.current = false;
+      setIsSpeaking(false);
+    }
+    if (isSpeakerDuckingRef.current) {
+      isSpeakerDuckingRef.current = false;
+      setIsSpeakerDuckingActive(false);
+    }
   }, []);
 
   /**
    * Routes raw microphone audio through Web Audio API noise-shaping nodes:
-   * High-pass (135Hz rumble cut) -> Low-pass (4.4kHz hiss trim) ->
-   * Presence peaking (+2dB @ 2.4kHz) -> Compressor -> Output Gain -> MediaStreamDestination.
+   * High-pass (120Hz rumble cut) -> Low-pass (6.5kHz hiss/feedback trim) ->
+   * Presence peaking (+1.5dB @ 2.4kHz) -> Compressor -> Smart Gate Gain -> MediaStreamDestination.
    * Never connects to ctx.destination so local speakers cannot echo/feedback.
    */
   const createCleanOutgoingMicStream = useCallback(
@@ -245,17 +278,18 @@ export function useRoomVoiceChat({
         presence.type = 'peaking';
         presence.frequency.value = 2400;
         presence.Q.value = 1.0;
-        presence.gain.value = 2.0;
+        presence.gain.value = 1.5;
 
         const compressor = ctx.createDynamicsCompressor();
         compressor.threshold.value = -24;
         compressor.knee.value = 16;
-        compressor.ratio.value = 3.0;
-        compressor.attack.value = 0.005;
-        compressor.release.value = 0.2;
+        compressor.ratio.value = 3.5;
+        compressor.attack.value = 0.004;
+        compressor.release.value = 0.18;
 
         const outGain = ctx.createGain();
-        outGain.gain.value = 1.0;
+        outGain.gain.value = isPushToTalkRef.current && !isPttPressedRef.current ? 0.0 : 1.0;
+        outgoingGainNodeRef.current = outGain;
 
         const analyser = ctx.createAnalyser();
         analyser.fftSize = 256;
@@ -270,14 +304,70 @@ export function useRoomVoiceChat({
         outGain.connect(analyser);
         outGain.connect(destination);
 
-        const data = new Uint8Array(analyser.frequencyBinCount);
+        const freqData = new Uint8Array(analyser.frequencyBinCount);
+        const remoteTimeBuf = new Float32Array(256);
+
         meterTimerRef.current = window.setInterval(() => {
-          analyser.getByteFrequencyData(data);
+          // 1. Inspect incoming speaker energy across remote peers for Smart Echo Gate
+          let maxRemoteRms = 0;
+          if (isSpeakerRef.current) {
+            remotePipelinesRef.current.forEach((pipeline, peerId) => {
+              if (hostMutedVoiceSetRef.current.has(peerId)) return;
+              try {
+                pipeline.analyser.getFloatTimeDomainData(remoteTimeBuf);
+                let sq = 0;
+                for (let i = 0; i < remoteTimeBuf.length; i++) {
+                  sq += remoteTimeBuf[i] * remoteTimeBuf[i];
+                }
+                const rms = Math.sqrt(sq / remoteTimeBuf.length);
+                if (rms > maxRemoteRms) maxRemoteRms = rms;
+              } catch {
+                // ignore analyser read errors
+              }
+            });
+          }
+
+          const nowMs = performance.now();
+          if (maxRemoteRms > SMART_GATE_RMS_THRESHOLD) {
+            speakerActivityUntilRef.current = nowMs + SMART_GATE_HOLD_MS;
+          }
+          const speakerBusy = isSpeakerRef.current && nowMs < speakerActivityUntilRef.current;
+
+          // 2. Smoothly gate outgoing mic transmission (PTT or Smart Echo Gate)
+          let targetOutGain = 1.0;
+          if (isPushToTalkRef.current) {
+            targetOutGain = isPttPressedRef.current ? (speakerBusy ? 0.55 : 1.0) : 0.0;
+          } else if (speakerBusy) {
+            targetOutGain = 0.035;
+          }
+
+          try {
+            if (ctx.state === 'running') {
+              outGain.gain.setTargetAtTime(targetOutGain, ctx.currentTime, 0.015);
+            } else {
+              outGain.gain.value = targetOutGain;
+            }
+          } catch {
+            outGain.gain.value = targetOutGain;
+          }
+
+          const nextDucking = !isPushToTalkRef.current && speakerBusy;
+          if (nextDucking !== isSpeakerDuckingRef.current) {
+            isSpeakerDuckingRef.current = nextDucking;
+            setIsSpeakerDuckingActive(nextDucking);
+          }
+
+          // 3. Detect local speaking status only when mic transmission is open
+          analyser.getByteFrequencyData(freqData);
           let sum = 0;
-          for (let i = 0; i < data.length; i++) sum += data[i];
-          const avg = sum / data.length;
-          setIsSpeaking(avg > 10);
-        }, 140);
+          for (let i = 0; i < freqData.length; i++) sum += freqData[i];
+          const avg = sum / freqData.length;
+          const nextSpeaking = targetOutGain > 0.1 && avg > 10;
+          if (nextSpeaking !== isSpeakingRef.current) {
+            isSpeakingRef.current = nextSpeaking;
+            setIsSpeaking(nextSpeaking);
+          }
+        }, 65);
 
         outgoingAudioCleanupRef.current = () => {
           try {
@@ -383,10 +473,13 @@ export function useRoomVoiceChat({
 
           const compressor = ctx.createDynamicsCompressor();
           compressor.threshold.value = -22;
-          compressor.knee.value = 15;
-          compressor.ratio.value = 3.0;
-          compressor.attack.value = 0.005;
-          compressor.release.value = 0.2;
+          compressor.knee.value = 14;
+          compressor.ratio.value = 3.5;
+          compressor.attack.value = 0.004;
+          compressor.release.value = 0.18;
+
+          const incomingAnalyser = ctx.createAnalyser();
+          incomingAnalyser.fftSize = 256;
 
           const gainNode = ctx.createGain();
           gainNode.gain.value = effectiveMuted ? 0 : 0.92;
@@ -394,22 +487,25 @@ export function useRoomVoiceChat({
           source.connect(highPass);
           highPass.connect(lowPass);
           lowPass.connect(compressor);
-          compressor.connect(gainNode);
+          compressor.connect(incomingAnalyser);
+          incomingAnalyser.connect(gainNode);
           gainNode.connect(ctx.destination);
 
           remotePipelinesRef.current.set(peerId, {
             streamId: remoteStream.id,
             gainNode,
+            analyser: incomingAnalyser,
             disconnect: () => {
               source.disconnect();
               highPass.disconnect();
               lowPass.disconnect();
               compressor.disconnect();
+              incomingAnalyser.disconnect();
               gainNode.disconnect();
             },
           });
 
-          // Mute the DOM <audio> element (keeps WebRTC stream pumping in Chrome without double audio)
+          // Keep the DOM <audio> jitter-buffer anchor strictly muted so Web Audio handles all playback cleanly
           audioEl.muted = true;
           audioEl.volume = 0;
           audioEl.play().catch(() => {});
@@ -745,6 +841,7 @@ export function useRoomVoiceChat({
           noiseSuppression: true,
           autoGainControl: true,
           channelCount: 1,
+          sampleRate: 48000,
         },
         video: false,
       });
@@ -834,6 +931,55 @@ export function useRoomVoiceChat({
     });
   }, [ensureAudioContext, syncRemoteAudioMuteStates]);
 
+  const setPttPressed = useCallback(
+    (pressed: boolean) => {
+      isPttPressedRef.current = pressed;
+      setIsPttPressedState(pressed);
+      const outGain = outgoingGainNodeRef.current;
+      const ctx = sharedAudioCtxRef.current;
+      if (outGain && isPushToTalkRef.current) {
+        const target = pressed ? 1.0 : 0.0;
+        try {
+          if (ctx && ctx.state === 'running') {
+            outGain.gain.setTargetAtTime(target, ctx.currentTime, 0.012);
+          } else {
+            outGain.gain.value = target;
+          }
+        } catch {
+          outGain.gain.value = target;
+        }
+      }
+    },
+    []
+  );
+
+  const togglePushToTalk = useCallback(() => {
+    ensureAudioContext();
+    setIsPushToTalk((prev) => {
+      const next = !prev;
+      isPushToTalkRef.current = next;
+      if (!next) {
+        isPttPressedRef.current = false;
+        setIsPttPressedState(false);
+      }
+      const outGain = outgoingGainNodeRef.current;
+      const ctx = sharedAudioCtxRef.current;
+      if (outGain) {
+        const target = next ? (isPttPressedRef.current ? 1.0 : 0.0) : 1.0;
+        try {
+          if (ctx && ctx.state === 'running') {
+            outGain.gain.setTargetAtTime(target, ctx.currentTime, 0.015);
+          } else {
+            outGain.gain.value = target;
+          }
+        } catch {
+          outGain.gain.value = target;
+        }
+      }
+      return next;
+    });
+  }, [ensureAudioContext]);
+
   const clearVoiceError = useCallback(() => {
     setVoiceError(null);
   }, []);
@@ -843,12 +989,17 @@ export function useRoomVoiceChat({
     isSpeakerEnabled,
     isConnectingMic,
     isSpeaking,
+    isPushToTalk,
+    isPttPressed,
+    isSpeakerDuckingActive,
     isHostMutedMic,
     voiceError,
     voicePeers,
     connectedAudioCount,
     toggleMic,
     toggleSpeaker,
+    togglePushToTalk,
+    setPttPressed,
     clearVoiceError,
   };
 }

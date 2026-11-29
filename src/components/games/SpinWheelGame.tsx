@@ -10,6 +10,7 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Sparkles, RotateCw, Trophy, Users } from 'lucide-react';
 import { soundFx } from '../../utils/soundFx';
+import { isSameUserId } from '../../lib/firebase';
 import { GameMode, MultiplayerRoom, SpinSyncedState } from '../../types/multiplayer';
 
 interface WheelSlice {
@@ -94,8 +95,8 @@ export const SpinWheelGame: React.FC<SpinWheelGameProps> = ({
   const myId = activePlayerId || userId;
   const activePlayers = currentRoom?.players || [];
   const currentTurnId =
-    currentRoom?.currentTurnUserId ||
     currentRoom?.currentTurn ||
+    currentRoom?.currentTurnUserId ||
     activePlayers[0]?.id ||
     currentRoom?.hostId ||
     '';
@@ -104,11 +105,17 @@ export const SpinWheelGame: React.FC<SpinWheelGameProps> = ({
     if (!isMultiplayer || !currentRoom) return gameMode === 'ai';
     if (isWaitingSpectator) return false;
     if (currentRoom.status === 'waiting' && !currentRoom.isOpenGroup) return false;
-    if (!currentRoom.isOpenGroup && !currentRoom.guest && !currentRoom.player2Id && activePlayers.length < 2) {
+    if (
+      !currentRoom.isOpenGroup &&
+      !currentRoom.guest &&
+      !currentRoom.guestId &&
+      !currentRoom.player2Id &&
+      activePlayers.length < 2
+    ) {
       return false;
     }
     if (currentRoom.status === 'finished') return false;
-    if (currentTurnId !== myId) return false;
+    if (!isSameUserId(currentTurnId, myId)) return false;
     return true;
   })();
 
@@ -218,9 +225,11 @@ export const SpinWheelGame: React.FC<SpinWheelGameProps> = ({
     setRotation(targetRotation);
 
     const spinnerName =
-      activePlayers.find((p) => p.id === myId)?.name || 'Player';
+      activePlayers.find((p) => isSameUserId(p.id, myId))?.name || 'Player';
+    const startMoveId = `spin_start_${myId}_${Date.now()}`;
 
     if (isMultiplayer && onSyncSpin && currentRoom) {
+      lastAppliedMoveIdRef.current = startMoveId;
       const startState: SpinSyncedState = {
         rotation: targetRotation,
         spinAngle: targetRotation,
@@ -233,6 +242,7 @@ export const SpinWheelGame: React.FC<SpinWheelGameProps> = ({
         spinsUsedByPlayer: roomSpinsUsed,
         round: roundNum,
         currentTurn: currentTurnId,
+        moveId: startMoveId,
       };
       // Hold turn on current spinner while wheel animates so both clients see live spin simultaneously
       onSyncSpin(startState, currentTurnId, 'playing');
@@ -268,12 +278,14 @@ export const SpinWheelGame: React.FC<SpinWheelGameProps> = ({
         const nextRound = latestRound + 1;
         setRoundNum(nextRound);
 
-        const seatIdx = activePlayers.findIndex((p) => p.id === myId);
+        const seatIdx = activePlayers.findIndex((p) => isSameUserId(p.id, myId));
         const nextPlayer =
           activePlayers.length > 0
             ? activePlayers[(seatIdx >= 0 ? seatIdx + 1 : 0) % activePlayers.length]
             : null;
         const nextTurnId = nextPlayer?.id || myId;
+        const finishMoveId = `spin_end_${myId}_${Date.now()}`;
+        lastAppliedMoveIdRef.current = finishMoveId;
 
         onSyncSpin(
           {
@@ -288,6 +300,7 @@ export const SpinWheelGame: React.FC<SpinWheelGameProps> = ({
             spinsUsedByPlayer: nextUsedMap,
             round: nextRound,
             currentTurn: nextTurnId,
+            moveId: finishMoveId,
           },
           nextTurnId,
           'playing'
@@ -321,11 +334,11 @@ export const SpinWheelGame: React.FC<SpinWheelGameProps> = ({
   };
 
   const turnPlayerName =
-    activePlayers.find((p) => p.id === currentTurnId)?.name?.split(' ')[0] || 'Player';
+    activePlayers.find((p) => isSameUserId(p.id, currentTurnId))?.name?.split(' ')[0] || 'Player';
 
   return (
     <div className="max-w-md mx-auto flex flex-col items-center space-y-5">
-      <div className="w-full flex items-center justify-between px-2 text-xs font-bold">
+      <div className="w-full flex items-center justify-between px-2 text-xs font-bold gap-2">
         <span className="text-slate-600 dark:text-slate-300">
           {isMultiplayer ? `Spins Used: ` : `Daily Spins Left: `}
           <span className="font-mono text-rose-600 dark:text-rose-400">
@@ -333,9 +346,15 @@ export const SpinWheelGame: React.FC<SpinWheelGameProps> = ({
           </span>
         </span>
         {isMultiplayer && (
-          <span className="text-[11px] font-bold text-indigo-600 dark:text-indigo-400 flex items-center gap-1">
+          <span
+            className={`px-2.5 py-1 rounded-xl text-[11px] font-extrabold flex items-center gap-1 ${
+              isAuthorizedSpinner
+                ? 'bg-emerald-500 text-white shadow-sm'
+                : 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-300/60 dark:border-amber-800'
+            }`}
+          >
             <Users className="w-3.5 h-3.5" />
-            {isAuthorizedSpinner ? 'Your Spin Turn' : `${turnPlayerName}'s Turn`}
+            {isAuthorizedSpinner ? 'Your Turn' : `${turnPlayerName}'s Turn`}
           </span>
         )}
         <span className="font-mono text-amber-600 dark:text-amber-400 tabular-nums">
@@ -346,7 +365,7 @@ export const SpinWheelGame: React.FC<SpinWheelGameProps> = ({
       {isMultiplayer && activePlayers.length > 0 && (
         <div className="w-full grid grid-cols-2 gap-2">
           {activePlayers.slice(0, 4).map((p) => {
-            const isTurn = p.id === currentTurnId;
+            const isTurn = isSameUserId(p.id, currentTurnId);
             return (
               <div
                 key={p.id}
@@ -356,7 +375,7 @@ export const SpinWheelGame: React.FC<SpinWheelGameProps> = ({
                     : 'bg-slate-50 dark:bg-slate-800/50 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
                 }`}
               >
-                <span className="truncate">{p.id === myId ? 'You' : p.name.split(' ')[0]}</span>
+                <span className="truncate">{isSameUserId(p.id, myId) ? 'You' : p.name.split(' ')[0]}</span>
                 <span className="font-mono font-black">{roomScores[p.id] ?? 0} Pts</span>
               </div>
             );

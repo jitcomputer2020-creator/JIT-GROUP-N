@@ -10,6 +10,7 @@ import {
   TruthAndDareHistoryItem,
 } from '../../types/multiplayer';
 import { APP_CONFIG } from '../../constants/branding';
+import { isSameUserId } from '../../lib/firebase';
 import {
   Sparkles,
   Flame,
@@ -104,18 +105,18 @@ export const TruthAndDareGame: React.FC<TruthAndDareGameProps> = ({
   const needsFriendToJoin = isMultiplayerRoom && !isOpenGroupRoom && activePlayers.length < 2;
   const currentRound = state?.round || 1;
   const phase = state?.phase || 'spinning';
-  const myPlayer = activePlayers.find((p) => p.id === currentUserId);
+  const myPlayer = activePlayers.find((p) => isSameUserId(p.id, currentUserId));
   const canOperateRound = !needsFriendToJoin && (isHost || isSeatedActivePlayer);
   const effectiveSelectedId = state?.selectedPlayerId || state?.activePlayerId || '';
-  const turnMatches = !currentTurnId || currentTurnId === currentUserId;
+  const turnMatches = !currentTurnId || isSameUserId(currentTurnId, currentUserId);
   const isMyTurn = state
-    ? canOperateRound && ((effectiveSelectedId === currentUserId && turnMatches) || isHost)
+    ? canOperateRound && ((isSameUserId(effectiveSelectedId, currentUserId) && turnMatches) || isHost)
     : canOperateRound;
 
   const pickRandomPlayer = (): RoomPlayer | null => {
     if (activePlayers.length === 0) return null;
     if (activePlayers.length === 1) return activePlayers[0];
-    const pool = activePlayers.filter((p) => p.id !== effectiveSelectedId);
+    const pool = activePlayers.filter((p) => !isSameUserId(p.id, effectiveSelectedId));
     const list = pool.length > 0 ? pool : activePlayers;
     return list[Math.floor(Math.random() * list.length)];
   };
@@ -260,7 +261,7 @@ export const TruthAndDareGame: React.FC<TruthAndDareGameProps> = ({
       'playing'
     );
 
-    if (roundStatus === 'completed' && (state.activePlayerId === currentUserId || isHost)) {
+    if (roundStatus === 'completed' && (isSameUserId(state.activePlayerId, currentUserId) || isHost)) {
       onRoundAward(15, `Completed ${activeChoice.toUpperCase()} Round #${state.round}`);
     }
   };
@@ -294,9 +295,10 @@ export const TruthAndDareGame: React.FC<TruthAndDareGameProps> = ({
         <div className="flex items-center gap-2">
           <div className="flex items-center -space-x-2">
             {activePlayers.slice(0, 5).map((p) => {
-              const isSpotlight = state?.activePlayerId === p.id;
+              const isSpotlight = isSameUserId(state?.activePlayerId, p.id);
               const isMuted =
-                mutedVoiceIds.includes(p.id) || mutedChatIds.includes(p.id);
+                mutedVoiceIds.some((id) => isSameUserId(id, p.id)) ||
+                mutedChatIds.some((id) => isSameUserId(id, p.id));
               return (
                 <div key={p.id} className="relative">
                   <img
@@ -390,7 +392,7 @@ export const TruthAndDareGame: React.FC<TruthAndDareGameProps> = ({
               </span>
               <h4 className="text-lg sm:text-xl font-black text-white">
                 {state.activePlayerName}
-                {state.activePlayerId === currentUserId ? ' (Your Turn!)' : ''}
+                {isSameUserId(state.activePlayerId, currentUserId) ? ' (Your Turn!)' : ''}
               </h4>
             </div>
 

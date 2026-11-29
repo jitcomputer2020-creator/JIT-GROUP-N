@@ -43,6 +43,15 @@ export interface CarromSyncedState {
   statusLog: string[];
   winnerMsg: string | null;
   finished: boolean;
+  phase?: 'shooting' | 'settled';
+  shotParams?: {
+    x: number;
+    angle: number;
+    power: number;
+    side: 'player' | 'opponent';
+    timestamp: number;
+  };
+  timestamp?: number;
   currentTurn?: string;
   moveId?: string;
   moveSeq?: number;
@@ -86,6 +95,67 @@ export interface SpinSyncedState {
   moveId?: string;
   moveSeq?: number;
   byPlayerId?: string;
+}
+
+export type TankPowerUpType = 'shield' | 'rapid' | 'speed' | 'repair';
+
+export interface TankSyncedEntity {
+  id: string;
+  name: string;
+  isBot: boolean;
+  team: 'south' | 'north';
+  x: number;
+  y: number;
+  vx?: number;
+  vy?: number;
+  angle: number;
+  turretAngle?: number;
+  hp: number;
+  maxHp: number;
+  alive: boolean;
+  kills: number;
+  shieldUntil?: number;
+  rapidUntil?: number;
+  speedUntil?: number;
+  updatedAtMs: number;
+}
+
+export interface TankSyncedShot {
+  id: string;
+  ownerId: string;
+  team: 'south' | 'north';
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  createdAtMs: number;
+}
+
+export interface TankSyncedPowerUp {
+  id: string;
+  type: TankPowerUpType;
+  x: number;
+  y: number;
+}
+
+export interface TankBattleSyncedState {
+  tanks?: Record<string, TankSyncedEntity>;
+  shots?: Record<string, TankSyncedShot[]>;
+  bots?: Record<string, TankSyncedEntity>;
+  botShots?: TankSyncedShot[];
+  broken?: Record<string, boolean>;
+  powerUps?: TankSyncedPowerUp[];
+  claimedPowerUps?: Record<string, string>;
+  botHits?: Record<string, number>;
+  flagUnlocked?: boolean;
+  winnerId?: string | null;
+  winnerName?: string | null;
+  finished?: boolean;
+  _startId?: string;
+  moveId?: string;
+  moveSeq?: number;
+  byPlayerId?: string;
+  timestamp?: number;
 }
 
 export interface InGameChatMessage {
@@ -169,6 +239,7 @@ export interface MultiplayerRoom {
   gameId: string;
   gameType?: string;
   hostId: string;
+  guestId?: string | null;
   host?: RoomParticipantInfo;
   guest?: RoomParticipantInfo | null;
   player1?: string;

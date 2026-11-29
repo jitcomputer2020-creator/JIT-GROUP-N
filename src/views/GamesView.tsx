@@ -21,19 +21,17 @@ import {
   CarromSyncedState,
   QuizSyncedState,
   SpinSyncedState,
+  TankBattleSyncedState,
 } from '../types/multiplayer';
 import { APP_CONFIG } from '../constants/branding';
 import { multiplayerSocket } from '../services/multiplayerSocket';
 import {
   auth,
+  isSameUserId,
   subscribeToFirebaseAuthState,
   createFirestoreGameRoom,
   joinFirestoreGameRoom,
   quickMatchFirestoreRoom,
-  tryAtomicallyJoinWaitingRoom,
-  findOtherWaitingQuickMatchRoom,
-  listWaitingQuickMatchRooms,
-  subscribeToPublicMatchmakingQueue,
   releasePublicQueueSlotIfOwner,
   leaveMatchmakingQueue,
   releasePreviousHostedRoom,
@@ -87,6 +85,7 @@ import { TicTacToeGame } from '../components/games/TicTacToeGame';
 import { LudoBoard, LUDO_COLORS } from '../components/games/LudoBoard';
 import { CarromBoard } from '../components/games/CarromBoard';
 import { SpinWheelGame } from '../components/games/SpinWheelGame';
+import { TankBattleGame } from '../components/games/TankBattleGame';
 import { LeaderboardPanel } from '../components/games/LeaderboardPanel';
 import { useRoomVoiceChat } from '../hooks/useRoomVoiceChat';
 import { useMultiplayerRoom } from '../hooks/useMultiplayerRoom';
@@ -247,7 +246,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
     currentRoomRef.current = currentRoom;
   }, [currentRoom]);
 
-  const isRoomHost = Boolean(currentRoom && currentRoom.hostId === activePlayer.id);
+  const isRoomHost = Boolean(currentRoom && isSameUserId(currentRoom.hostId, activePlayer.id));
   const isRoomMatchStarted = useCallback((room: MultiplayerRoom | null | undefined): boolean => {
     if (!room) return false;
     if (
@@ -259,7 +258,8 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
       return true;
     }
     const hasPlayer2 = Boolean(
-      (room.player2Id && room.player2Id.trim().length > 0) ||
+      (room.guestId && room.guestId.trim().length > 0) ||
+        (room.player2Id && room.player2Id.trim().length > 0) ||
         (room.player2 && room.player2.trim().length > 0) ||
         room.players.length >= 2
     );
@@ -272,10 +272,10 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
     return false;
   }, []);
   const isWaitingSpectator = Boolean(
-    currentRoom && (currentRoom.waitingPlayers || []).some((p) => p.id === activePlayer.id)
+    currentRoom && (currentRoom.waitingPlayers || []).some((p) => isSameUserId(p.id, activePlayer.id))
   );
   const isSeatedActivePlayer = Boolean(
-    !currentRoom || currentRoom.players.some((p) => p.id === activePlayer.id)
+    !currentRoom || currentRoom.players.some((p) => isSameUserId(p.id, activePlayer.id))
   );
 
   const {
@@ -293,10 +293,10 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
     setCurrentRoom,
   });
   const isHostMutedMyVoice = Boolean(
-    currentRoom && (currentRoom.mutedVoiceIds || []).includes(activePlayer.id)
+    currentRoom && (currentRoom.mutedVoiceIds || []).some((id) => isSameUserId(id, activePlayer.id))
   );
   const isHostMutedMyChat = Boolean(
-    currentRoom && (currentRoom.mutedChatIds || []).includes(activePlayer.id)
+    currentRoom && (currentRoom.mutedChatIds || []).some((id) => isSameUserId(id, activePlayer.id))
   );
   const allRoomParticipants = useMemo(
     () =>
@@ -545,10 +545,11 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
   slStateRef.current = { positions: slPositions, turn: slTurn, finished: slFinished };
 
   // --------------------------------------------------------------------------
-  // GAME 6 & 7: CARROM & LUCKY SPIN SYNCED STATE
+  // GAME 6, 7 & 9: CARROM, LUCKY SPIN & TANK BATTLE 2D SYNCED STATE
   // --------------------------------------------------------------------------
   const [carromSyncedState, setCarromSyncedState] = useState<CarromSyncedState | null>(null);
   const [spinSyncedState, setSpinSyncedState] = useState<SpinSyncedState | null>(null);
+  const [tankSyncedState, setTankSyncedState] = useState<TankBattleSyncedState | null>(null);
 
   // Ludo Seat Mapping: 2-player online rooms use Red (0) vs Yellow (2) opposite corners!
   const ludoInactiveSeats = useMemo<number[]>(() => {
@@ -561,10 +562,13 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
 
   const myLudoSeat = useMemo<0 | 1 | 2 | 3>(() => {
     if (gameMode === 'ai' || !currentRoom) return 0;
-    const idx = currentRoom.players.findIndex((p) => p.id === activePlayer.id);
-    if (idx <= 0) return 0;
-    if (currentRoom.players.length <= 2) return 2;
-    return (idx % 4) as 0 | 1 | 2 | 3;
+    const idx = currentRoom.players.findIndex((p) => isSameUserId(p.id, activePlayer.id));
+    if (idx >= 0) {
+      if (currentRoom.players.length <= 2) return idx === 0 ? 0 : 2;
+      return (idx % 4) as 0 | 1 | 2 | 3;
+    }
+    if (isSameUserId(currentRoom.guestId || currentRoom.player2Id, activePlayer.id)) return 2;
+    return 0;
   }, [gameMode, currentRoom, activePlayer.id]);
 
   const getNextActiveLudoTurn = useCallback(
@@ -832,6 +836,33 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
     setTruthDareState(null);
   }, []);
 
+  const resetTankBattleState = useCallback((sync = false) => {
+    awardedMatchRef.current.tank_battle = false;
+    const freshTank: TankBattleSyncedState = {
+      tanks: {},
+      shots: {},
+      bots: {},
+      botShots: [],
+      broken: {},
+      powerUps: [],
+      claimedPowerUps: {},
+      botHits: {},
+      flagUnlocked: false,
+      winnerId: null,
+      winnerName: null,
+      finished: false,
+      _startId: `tank_${Date.now()}`,
+      moveSeq: 0,
+      moveId: `tank_reset_${Date.now()}`,
+    };
+    setTankSyncedState(freshTank);
+    if (sync && currentRoomRef.current) {
+      const room = currentRoomRef.current;
+      multiplayerSocket.rematchGame(room.roomCode, freshTank);
+      rematchFirestoreGameRoom(room.roomCode, freshTank, room.players[0]?.id || room.hostId).catch(() => {});
+    }
+  }, []);
+
   const applySyncedMoveState = useCallback(
     (moveAction: string, gameState: any) => {
       if (!gameState || typeof gameState !== 'object') return;
@@ -870,13 +901,14 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
         resetCarromState(false);
         resetSpinState();
         resetTruthDare();
+        resetTankBattleState(false);
         return;
       }
 
       const isFromOpponent =
         typeof gameState.byPlayerId === 'string' &&
         gameState.byPlayerId.length > 0 &&
-        gameState.byPlayerId !== activePlayerIdRef.current;
+        !isSameUserId(gameState.byPlayerId, activePlayerIdRef.current);
 
       if (moveAction === 'TTT_MOVE') {
         // Handled directly via Firestore onSnapshot inside TicTacToeGame.tsx
@@ -998,9 +1030,11 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
         if (synced.source) setQuizSource(synced.source);
         if (synced.scores && typeof synced.scores === 'object') {
           setQuizMultiplayerScores(synced.scores);
-          const mySyncedScore = synced.scores[activePlayerIdRef.current];
-          if (typeof mySyncedScore === 'number') {
-            setQuizScore(mySyncedScore);
+          const myScoreEntry = Object.entries(synced.scores).find(([pid]) =>
+            isSameUserId(pid, activePlayerIdRef.current)
+          );
+          if (myScoreEntry && typeof myScoreEntry[1] === 'number') {
+            setQuizScore(myScoreEntry[1]);
           }
         }
         if (synced.answersByQ && typeof synced.answersByQ === 'object') {
@@ -1022,9 +1056,12 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
         if (typeof synced.finished === 'boolean') {
           setQuizFinished(synced.finished);
           if (synced.finished) {
-            const myFinal = Number(synced.scores?.[activePlayerIdRef.current] ?? 0);
+            const myScoreEntry = Object.entries(synced.scores || {}).find(([pid]) =>
+              isSameUserId(pid, activePlayerIdRef.current)
+            );
+            const myFinal = Number(myScoreEntry?.[1] ?? 0);
             const otherScores = Object.entries(synced.scores || {})
-              .filter(([pid]) => pid !== activePlayerIdRef.current)
+              .filter(([pid]) => !isSameUserId(pid, activePlayerIdRef.current))
               .map(([, val]) => Number(val || 0));
             const topOther = otherScores.length > 0 ? Math.max(...otherScores) : 0;
             const wonMatch = otherScores.length > 0 ? myFinal >= topOther : myFinal >= 300;
@@ -1044,6 +1081,35 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
         }
       } else if (moveAction === 'TD_MOVE') {
         setTruthDareState(gameState as TruthAndDareState);
+      } else if (moveAction === 'TANK_MOVE') {
+        const incoming = gameState as TankBattleSyncedState;
+        setTankSyncedState((prev) => ({
+          ...(prev || {}),
+          ...incoming,
+          tanks: {
+            ...(prev?.tanks || {}),
+            ...(incoming.tanks || {}),
+          },
+          shots: {
+            ...(prev?.shots || {}),
+            ...(incoming.shots || {}),
+          },
+          broken: {
+            ...(prev?.broken || {}),
+            ...(incoming.broken || {}),
+          },
+          claimedPowerUps: {
+            ...(prev?.claimedPowerUps || {}),
+            ...(incoming.claimedPowerUps || {}),
+          },
+          botHits: {
+            ...(prev?.botHits || {}),
+            ...(incoming.botHits || {}),
+          },
+          bots: incoming.bots !== undefined ? incoming.bots : prev?.bots,
+          botShots: incoming.botShots !== undefined ? incoming.botShots : prev?.botShots,
+          powerUps: incoming.powerUps !== undefined ? incoming.powerUps : prev?.powerUps,
+        }));
       }
     },
     [
@@ -1057,6 +1123,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
       resetQuiz,
       resetSnakeLadder,
       resetSpinState,
+      resetTankBattleState,
       resetTruthDare,
       triggerGameAward,
     ]
@@ -1074,16 +1141,18 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
         roomCode,
         (room, moveAction) => {
           const stillMember =
-            room.players.some((p) => p.id === activePlayer.id) ||
-            (room.waitingPlayers || []).some((p) => p.id === activePlayer.id) ||
-            room.player1Id === activePlayer.id ||
-            room.player1 === activePlayer.id ||
-            room.hostId === activePlayer.id ||
-            room.player2 === activePlayer.id ||
-            room.player2Id === activePlayer.id ||
+            room.players.some((p) => isSameUserId(p.id, activePlayer.id)) ||
+            (room.waitingPlayers || []).some((p) => isSameUserId(p.id, activePlayer.id)) ||
+            isSameUserId(room.player1Id, activePlayer.id) ||
+            isSameUserId(room.player1, activePlayer.id) ||
+            isSameUserId(room.hostId, activePlayer.id) ||
+            isSameUserId(room.player2, activePlayer.id) ||
+            isSameUserId(room.player2Id, activePlayer.id) ||
+            isSameUserId(room.guestId, activePlayer.id) ||
             Boolean(
-              firebaseAuthUid &&
-                (room.player1AuthUid === firebaseAuthUid || room.player2AuthUid === firebaseAuthUid)
+              (firebaseAuthUid || fbAuthUid) &&
+                (room.player1AuthUid === (firebaseAuthUid || fbAuthUid) ||
+                  room.player2AuthUid === (firebaseAuthUid || fbAuthUid))
             );
 
           if (!stillMember) {
@@ -1115,7 +1184,8 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
           prevRoomStatusRef.current = room.status;
 
           const hasPlayer2 = Boolean(
-            (room.player2Id && room.player2Id.trim().length > 0) ||
+            (room.guestId && room.guestId.trim().length > 0) ||
+              (room.player2Id && room.player2Id.trim().length > 0) ||
               (room.player2 && room.player2.trim().length > 0)
           );
           const isRoomActive =
@@ -1176,6 +1246,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
             resetCarromState(false);
             resetSpinState();
             resetTruthDare();
+            resetTankBattleState(false);
           }
 
           if (Array.isArray(room.messages) && room.messages.length > 0) {
@@ -1213,11 +1284,27 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
               ? 'SPIN_MOVE'
               : room.gameId === 'truth_dare'
               ? 'TD_MOVE'
+              : room.gameId === 'tank_battle'
+              ? 'TANK_MOVE'
               : 'TTT_MOVE';
+          const hasSyncedMovePayload = Boolean(
+            syncedBoardState &&
+              typeof syncedBoardState === 'object' &&
+              (syncedBoardState.moveId ||
+                (room.gameId === 'carrom' &&
+                  Array.isArray(syncedBoardState.coins) &&
+                  syncedBoardState.coins.length > 0) ||
+                (room.gameId === 'tank_battle' &&
+                  ((syncedBoardState.tanks && Object.keys(syncedBoardState.tanks).length > 0) ||
+                    (syncedBoardState.bots && Object.keys(syncedBoardState.bots).length > 0))) ||
+                (room.gameId !== 'carrom' &&
+                  room.gameId !== 'tank_battle' &&
+                  Object.keys(syncedBoardState).some((k) => !k.startsWith('_'))))
+          );
           const effectiveMoveAction =
             moveAction && moveAction !== 'ROOM_CREATED' && moveAction !== 'GAME_START'
               ? moveAction
-              : syncedBoardState && typeof syncedBoardState === 'object'
+              : hasSyncedMovePayload
               ? inferredAction
               : '';
           if (syncedBoardState && effectiveMoveAction) {
@@ -1248,6 +1335,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
       resetQuiz,
       resetSnakeLadder,
       resetSpinState,
+      resetTankBattleState,
       resetTruthDare,
       showRewardToast,
       spawnFloatingReaction,
@@ -1329,6 +1417,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
       resetCarromState(false);
       resetSpinState();
       resetTruthDare();
+      resetTankBattleState(false);
     };
 
     const handleChatMessage = (data: { message: InGameChatMessage }) => {
@@ -1372,7 +1461,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
     };
 
     const handlePlayerKicked = (data: { targetPlayerId: string; room: MultiplayerRoom }) => {
-      if (data.targetPlayerId === activePlayer.id) {
+      if (isSameUserId(data.targetPlayerId, activePlayer.id)) {
         setCurrentRoom(null);
         setWaiting(false);
         setGameStarted(false);
@@ -1444,6 +1533,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
       currentRoom.status === 'active' ||
       currentRoom.status === 'playing' ||
       currentRoom.status === 'in_game' ||
+      Boolean(currentRoom.guestId && currentRoom.guestId.trim().length > 0) ||
       Boolean(currentRoom.player2Id && currentRoom.player2Id.trim().length > 0) ||
       isRoomMatchStarted(currentRoom)
     ) {
@@ -1502,6 +1592,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
         resetCarromState(false);
         resetSpinState();
         resetTruthDare();
+        resetTankBattleState(false);
       } else {
         const lastAction =
           room.gameId === 'ludo'
@@ -1518,6 +1609,8 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
             ? 'SPIN_MOVE'
             : room.gameId === 'truth_dare'
             ? 'TD_MOVE'
+            : room.gameId === 'tank_battle'
+            ? 'TANK_MOVE'
             : 'TTT_MOVE';
         applySyncedMoveState(lastAction, syncedBoard);
       }
@@ -1538,89 +1631,29 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
       showRewardToast(`Match found! Connected to Room #${displayCode}`);
     };
 
-    const tryMergeIntoWaitingRooms = async (candidates: MultiplayerRoom[]) => {
-      if (!candidates.length || cancelled || settled || joining) return;
-      // Deterministic clock-skew-free tie breaker: higher roomCode yields to lower roomCode
-      const yieldTargets = [...candidates]
-        .filter((c) => c.roomCode < myCode)
-        .sort((a, b) => (a.roomCode < b.roomCode ? -1 : a.roomCode > b.roomCode ? 1 : 0));
-      if (yieldTargets.length === 0) return;
-
-      joining = true;
-      const localPlayer = activePlayerRef.current;
-      try {
-        for (const candidate of yieldTargets) {
-          if (cancelled || settled) return;
-          await releasePublicQueueSlotIfOwner(selectedGame, localPlayer.id, myCode).catch(() => {});
-          const joined =
-            (await tryAtomicallyJoinWaitingRoom(candidate.roomCode, selectedGame, localPlayer)) ||
-            (await joinFirestoreGameRoom(candidate.roomCode, selectedGame, localPlayer).catch(() => null));
-          if (!cancelled && !settled && joined) {
-            // Detach old waiting room listener FIRST so deleting myCode doesn't fire onRoomDeleted -> gameMode('ai')
-            detachRoomSubscription();
-            await kickOrLeaveFirestoreRoom(myCode, localPlayer.id).catch(() => {});
-            enterMatchedRoom(joined, true);
-            return;
-          }
-        }
-        joining = false;
-      } catch {
-        joining = false;
-      }
-    };
-
-    const checkOwnRoomAndMergeIfNeeded = async () => {
+    const checkOwnRoom = async () => {
       if (cancelled || settled || joining) return;
       try {
         // Direct server read guarantees instant transition even if onSnapshot stream lags
         const freshOwnRoom = await fetchFirestoreGameRoomByCode(myCode);
         if (!cancelled && !settled && freshOwnRoom && isRoomMatchStarted(freshOwnRoom)) {
           enterMatchedRoom(freshOwnRoom, false);
-          return;
-        }
-        const candidates = await listWaitingQuickMatchRooms(
-          selectedGame,
-          myCode,
-          activePlayerRef.current.id
-        );
-        if (candidates.length > 0) {
-          await tryMergeIntoWaitingRooms(candidates);
-        } else {
-          const single = await findOtherWaitingQuickMatchRoom(
-            selectedGame,
-            myCode,
-            activePlayerRef.current.id
-          );
-          if (single) {
-            await tryMergeIntoWaitingRooms([single]);
-          }
         }
       } catch {
         // Retry on next poll tick
       }
     };
 
-    // Real-time queue listener + fast 1.5s server verification guarantees instant match transition
-    const unsubQueue = subscribeToPublicMatchmakingQueue(
-      selectedGame,
-      myCode,
-      activePlayerRef.current.id,
-      (waitingRooms) => {
-        if (waitingRooms.length > 0 && !cancelled && !settled && !joining) {
-          void tryMergeIntoWaitingRooms(waitingRooms);
-        }
-      }
-    );
-
     const initialPollTimer = window.setTimeout(() => {
-      void checkOwnRoomAndMergeIfNeeded();
+      void checkOwnRoom();
     }, 350);
 
     const pollTimer = window.setInterval(() => {
-      void checkOwnRoomAndMergeIfNeeded();
+      void checkOwnRoom();
     }, 1500);
 
-    // If no online player joins within 15 seconds, pair automatically with an active Demo Challenger
+    // Auto-fill Tank Battle 2D within 5 seconds (other games within 15 seconds)
+    const botWaitMs = selectedGame === 'tank_battle' ? 5000 : 15000;
     const demoFallbackTimer = window.setTimeout(() => {
       if (cancelled || settled || joining) return;
       joining = true;
@@ -1645,7 +1678,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
           joining = false;
         }
       })();
-    }, 15000);
+    }, botWaitMs);
 
     const handleBeforeUnload = () => {
       void releasePublicQueueSlotIfOwner(selectedGame, activePlayerRef.current.id, myCode);
@@ -1655,7 +1688,6 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
 
     return () => {
       cancelled = true;
-      unsubQueue();
       window.removeEventListener('beforeunload', handleBeforeUnload);
       window.clearTimeout(initialPollTimer);
       window.clearInterval(pollTimer);
@@ -1679,6 +1711,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
     resetSnakeLadder,
     resetCarromState,
     resetSpinState,
+    resetTankBattleState,
     resetTruthDare,
     showRewardToast,
   ]);
@@ -1717,7 +1750,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
     setChatMessages([]);
     try {
       await cleanupActiveRoomBeforeSwitch();
-      const maxP = selectedGame === 'ludo' ? 4 : 2;
+      const maxP = selectedGame === 'ludo' || selectedGame === 'tank_battle' ? 4 : 2;
       const room = await createFirestoreGameRoom(selectedGame, maxP, activePlayer, false);
       currentRoomRef.current = room;
       setCurrentRoom(room);
@@ -1739,7 +1772,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
     setGameStarted(false);
     setJoinError(null);
     const oldCode = currentRoom.roomCode;
-    const maxP = currentRoom.maxPlayers || (selectedGame === 'ludo' ? 4 : 2);
+    const maxP = currentRoom.maxPlayers || (selectedGame === 'ludo' || selectedGame === 'tank_battle' ? 4 : 2);
     try {
       detachRoomSubscription();
       multiplayerSocket.leaveRoom(oldCode, activePlayer.id);
@@ -1793,6 +1826,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
       resetCarromState(false);
       resetSpinState();
       resetTruthDare();
+      resetTankBattleState(false);
       showRewardToast(
         `Open Group #${room.roomCode} live (${activeSeatLimit} active seats · unlimited waiting queue)!`
       );
@@ -1842,10 +1876,11 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
         resetCarromState(false);
         resetSpinState();
         resetTruthDare();
+        resetTankBattleState(false);
       } else {
         setIsLobbyOpen(true);
       }
-      if (room.waitingPlayers?.some((w) => w.id === activePlayer.id)) {
+      if (room.waitingPlayers?.some((w) => isSameUserId(w.id, activePlayer.id))) {
         showRewardToast(
           `Active seats full — you joined the Waiting Seat queue in Room #${room.roomCode}!`
         );
@@ -1867,6 +1902,8 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
             ? 'SPIN_MOVE'
             : room.gameId === 'truth_dare'
             ? 'TD_MOVE'
+            : room.gameId === 'tank_battle'
+            ? 'TANK_MOVE'
             : 'TTT_MOVE';
         applySyncedMoveState(lastAction, hydratedState);
       }
@@ -1934,7 +1971,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
     setChatMessages([]);
     try {
       await cleanupActiveRoomBeforeSwitch();
-      const maxP = selectedGame === 'ludo' ? 4 : 2;
+      const maxP = selectedGame === 'ludo' || selectedGame === 'tank_battle' ? 4 : 2;
       const room = await createFirestoreGameRoom(selectedGame, maxP, activePlayer, false);
       currentRoomRef.current = room;
       setCurrentRoom(room);
@@ -2019,6 +2056,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
         resetCarromState(false);
         resetSpinState();
         resetTruthDare();
+        resetTankBattleState(false);
         const displayCode =
           room.roomCode.length > 8 ? room.roomCode.slice(0, 6).toUpperCase() : room.roomCode;
         soundFx.playWin();
@@ -2060,6 +2098,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
     resetCarromState(false);
     resetSpinState();
     resetTruthDare();
+    resetTankBattleState(false);
   };
 
   const handleStartRoomGame = async () => {
@@ -2077,6 +2116,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
     resetCarromState(false);
     resetSpinState();
     resetTruthDare();
+    resetTankBattleState(false);
     setWaiting(false);
     setGameStarted(true);
     setIsLobbyOpen(false);
@@ -2173,6 +2213,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
         resetCarromState(false);
         resetSpinState();
         resetTruthDare();
+        resetTankBattleState(false);
         setSubView('play');
         currentRoomRef.current = botRoom;
         setCurrentRoom(botRoom);
@@ -2485,8 +2526,8 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
   const getPlayerIdForLudoSeat = useCallback((seat: 0 | 1 | 2 | 3): string | undefined => {
     const room = currentRoomRef.current;
     if (!room) return undefined;
-    const p1 = room.players[0]?.id || room.player1Id || room.hostId || undefined;
-    const p2 = room.players[1]?.id || room.player2Id || undefined;
+    const p1 = room.hostId || room.players[0]?.id || room.player1Id || undefined;
+    const p2 = room.guestId || room.players[1]?.id || room.player2Id || undefined;
     if (room.players.length <= 2) {
       return seat === 0 ? p1 : seat === 2 ? p2 : undefined;
     }
@@ -3077,10 +3118,10 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
       return;
     }
     if (gameMode !== 'ai' && currentRoom) {
-      const p1Id = currentRoom.players[0]?.id || currentRoom.player1Id || currentRoom.hostId || undefined;
-      const p2Id = currentRoom.players[1]?.id || currentRoom.player2Id || undefined;
+      const p1Id = currentRoom.hostId || currentRoom.players[0]?.id || currentRoom.player1Id || undefined;
+      const p2Id = currentRoom.guestId || currentRoom.players[1]?.id || currentRoom.player2Id || undefined;
       const expectedPlayerId = chessTurn === 'white' ? p1Id : p2Id;
-      const isWhitePlayer = p1Id === activePlayer.id;
+      const isWhitePlayer = isSameUserId(p1Id, activePlayer.id);
       const myColor = isWhitePlayer ? 'white' : 'black';
       if (myColor !== chessTurn || !isAuthorizedTurnActor(expectedPlayerId)) {
         soundFx.playError();
@@ -3200,12 +3241,14 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
     setChessMoveLog(newLog);
 
     if (currentRoom) {
-      const nextTurnId = nextTurn === 'white' ? currentRoom.players[0]?.id : currentRoom.players[1]?.id;
+      const p1Id = currentRoom.hostId || currentRoom.players[0]?.id || currentRoom.player1Id || undefined;
+      const p2Id = currentRoom.guestId || currentRoom.players[1]?.id || currentRoom.player2Id || undefined;
+      const nextTurnId = nextTurn === 'white' ? p1Id : p2Id;
       const winPlayerId =
         winnerResult === 'white'
-          ? currentRoom.players[0]?.id || null
+          ? p1Id || null
           : winnerResult === 'black'
-          ? currentRoom.players[1]?.id || null
+          ? p2Id || null
           : null;
       broadcastRoomMove(
         'CHESS_MOVE',
@@ -3326,10 +3369,10 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
       }
       if (gameModeRef.current !== 'ai' && currentRoomRef.current) {
         const room = currentRoomRef.current;
-        const p1Id = room.players[0]?.id || room.player1Id || room.hostId || undefined;
-        const p2Id = room.players[1]?.id || room.player2Id || undefined;
+        const p1Id = room.hostId || room.players[0]?.id || room.player1Id || undefined;
+        const p2Id = room.guestId || room.players[1]?.id || room.player2Id || undefined;
         const expectedSeatId = side === 'p1' ? p1Id : p2Id;
-        const mySide = p1Id === activePlayerIdRef.current ? 'p1' : 'p2';
+        const mySide = isSameUserId(p1Id, activePlayerIdRef.current) ? 'p1' : 'p2';
         if (side !== mySide || !isAuthorizedTurnActor(expectedSeatId)) {
           soundFx.playError();
           return;
@@ -3353,8 +3396,8 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
         }
         const room = currentRoomRef.current;
         if (gameModeRef.current !== 'ai' && room) {
-          const p1Id = room.players[0]?.id || room.player1Id || room.hostId || undefined;
-          const p2Id = room.players[1]?.id || room.player2Id || undefined;
+          const p1Id = room.hostId || room.players[0]?.id || room.player1Id || undefined;
+          const p2Id = room.guestId || room.players[1]?.id || room.player2Id || undefined;
           const expectedSeatId = side === 'p1' ? p1Id : p2Id;
           if (!isAuthorizedTurnActor(expectedSeatId)) {
             setSlRolling(false);
@@ -3405,9 +3448,9 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
           slStateRef.current = { positions: updatedPos, turn: side, finished: true };
           setSlFinished(true);
           soundFx.playWin();
-          const p1Id = room?.players[0]?.id || room?.player1Id || room?.hostId || '';
-          const p2Id = room?.players[1]?.id || room?.player2Id || '';
-          const mySide = room ? (p1Id === activePlayerIdRef.current ? 'p1' : 'p2') : 'p1';
+          const p1Id = room?.hostId || room?.players[0]?.id || room?.player1Id || '';
+          const p2Id = room?.guestId || room?.players[1]?.id || room?.player2Id || '';
+          const mySide = room ? (isSameUserId(p1Id, activePlayerIdRef.current) ? 'p1' : 'p2') : 'p1';
           const playerWon = side === mySide;
           setSlMessage(
             playerWon
@@ -3459,8 +3502,8 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
         setSlMessage(finalMsg);
 
         if (room) {
-          const p1Id = room.players[0]?.id || room.player1Id || room.hostId || '';
-          const p2Id = room.players[1]?.id || room.player2Id || '';
+          const p1Id = room.hostId || room.players[0]?.id || room.player1Id || '';
+          const p2Id = room.guestId || room.players[1]?.id || room.player2Id || '';
           const nextTurnId = nextTurn === 'p1' ? p1Id : p2Id;
           const slScores: Record<string, number> = {
             ...(p1Id ? { [p1Id]: updatedPos.p1 } : {}),
@@ -3509,16 +3552,16 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
     if (!room || !room.isBotMatch || room.status === 'finished' || !isRoomMatchStarted(room)) {
       return;
     }
-    const p1Id = room.players[0]?.id || room.player1Id || room.hostId || '';
-    const p2Id = room.players[1]?.id || room.player2Id || '';
-    const roomTurnId = room.currentTurnUserId || room.currentTurn || '';
-    if (!p1Id || p1Id !== activePlayer.id || !p2Id.startsWith('bot_demo_')) {
+    const p1Id = room.hostId || room.players[0]?.id || room.player1Id || '';
+    const p2Id = room.guestId || room.players[1]?.id || room.player2Id || '';
+    const roomTurnId = room.currentTurn || room.currentTurnUserId || '';
+    if (!p1Id || !isSameUserId(p1Id, activePlayer.id) || !p2Id.startsWith('bot_demo_')) {
       return;
     }
     if (selectedGame !== 'snake_ladder' && selectedGame !== 'ludo' && selectedGame !== 'chess') {
       return;
     }
-    if (roomTurnId !== p2Id) {
+    if (!isSameUserId(roomTurnId, p2Id)) {
       return;
     }
 
@@ -3978,9 +4021,9 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
     ) {
       return;
     }
-    const p1Id = room.players[0]?.id || room.player1Id || room.hostId || '';
-    const p2Id = room.players[1]?.id || room.player2Id || '';
-    if (!p1Id || p1Id !== activePlayer.id || !p2Id.startsWith('bot_demo_')) {
+    const p1Id = room.hostId || room.players[0]?.id || room.player1Id || '';
+    const p2Id = room.guestId || room.players[1]?.id || room.player2Id || '';
+    if (!p1Id || !isSameUserId(p1Id, activePlayer.id) || !p2Id.startsWith('bot_demo_')) {
       return;
     }
     const qAnswers = quizAnswersByQ[quizIndex] || {};
@@ -4112,6 +4155,12 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
           'Spin for the next spotlight player, choose Truth or Dare, and pick System Choice or write your Own Choice challenge.',
           'Completing a round earns +15 JIT Points and logs into live round history. Hosts can rotate Waiting Seat players any time!',
         ];
+      case 'tank_battle':
+        return [
+          'Drive your armored tank across the 1600x1200 arena using WASD/Arrow keys (PC) or the touch Virtual Joystick (Mobile). Press Space or FIRE to blast.',
+          'Use Brick Walls as destructible cover, cross the 3 River Bridges, hide inside Green Bushes, and grab Shield, Rapid-Fire, Speed & Repair power-ups.',
+          'Eliminate all enemy defenders to unlock the North Base Flag, then drive into the Flag Zone to capture it and win +45 to +60 JIT Points!',
+        ];
     }
   };
 
@@ -4140,7 +4189,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
               </span>
             </div>
             <h2 className="text-xl sm:text-2xl font-black tracking-tight mb-1.5">
-              8 Playable Games · Live JIT Points
+              9 Playable Games · Live JIT Points
             </h2>
             <p className="text-xs sm:text-sm text-blue-100 leading-relaxed mb-3">
               Auto-Matchmaking, Open Group Truth & Dare, Waiting Seat Rotation, Live Emoji Reactions, and WebRTC Voice Chat.
@@ -4333,6 +4382,9 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
               isSpeakerEnabled={voiceChat.isSpeakerEnabled}
               isConnectingMic={voiceChat.isConnectingMic}
               isSpeaking={voiceChat.isSpeaking}
+              isPushToTalk={voiceChat.isPushToTalk}
+              isPttPressed={voiceChat.isPttPressed}
+              isSpeakerDuckingActive={voiceChat.isSpeakerDuckingActive}
               isHostMutedMic={isHostMutedMyVoice}
               hostMutedVoiceIds={currentRoom?.mutedVoiceIds || []}
               voiceError={voiceChat.voiceError}
@@ -4340,6 +4392,8 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
               localPlayerId={activePlayer.id}
               onToggleMic={voiceChat.toggleMic}
               onToggleSpeaker={voiceChat.toggleSpeaker}
+              onTogglePushToTalk={voiceChat.togglePushToTalk}
+              onSetPttPressed={voiceChat.setPttPressed}
               onClearError={voiceChat.clearVoiceError}
             />
 
@@ -4406,25 +4460,64 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
 
             {currentRoom &&
               !currentRoom.isOpenGroup &&
-              (gameStarted || isRoomMatchStarted(currentRoom)) && (
-              <div className="mb-4 p-3 bg-emerald-50/90 dark:bg-emerald-950/35 border border-emerald-200 dark:border-emerald-800 rounded-2xl flex flex-wrap items-center justify-between gap-2 text-xs">
-                <div className="flex items-center gap-2 font-bold text-emerald-900 dark:text-emerald-200">
-                  <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-                  <span>
-                    Room #{currentRoom.roomCode.length > 8 ? currentRoom.roomCode.slice(0, 6).toUpperCase() : currentRoom.roomCode} · Live Match
-                  </span>
-                </div>
-                <div className="flex items-center gap-2 text-slate-700 dark:text-slate-200 font-semibold">
-                  <span className="px-2 py-0.5 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
-                    P1: {currentRoom.player1Name || currentRoom.players[0]?.name || 'Player 1'}
-                  </span>
-                  <span className="text-slate-400 font-black">VS</span>
-                  <span className="px-2 py-0.5 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
-                    P2: {currentRoom.player2Name || currentRoom.players[1]?.name || 'Opponent'}
-                  </span>
-                </div>
-              </div>
-            )}
+              (gameStarted || isRoomMatchStarted(currentRoom)) && (() => {
+                const p1Name =
+                  currentRoom.player1Name || currentRoom.players[0]?.name || 'Player 1';
+                const p2Name =
+                  currentRoom.player2Name || currentRoom.players[1]?.name || 'Opponent';
+                const bannerTurnId =
+                  currentRoom.currentTurn ||
+                  currentRoom.currentTurnUserId ||
+                  currentRoom.hostId ||
+                  currentRoom.players[0]?.id ||
+                  '';
+                const isMyBannerTurn = Boolean(
+                  bannerTurnId && isSameUserId(activePlayer.id, bannerTurnId)
+                );
+                const matchedTurnPlayer = currentRoom.players.find((p) =>
+                  isSameUserId(p.id, bannerTurnId)
+                );
+                const turnOwnerFirstName = (
+                  matchedTurnPlayer?.name ||
+                  (isSameUserId(
+                    bannerTurnId,
+                    currentRoom.hostId || currentRoom.players[0]?.id || currentRoom.player1Id
+                  )
+                    ? p1Name
+                    : p2Name)
+                ).split(' ')[0];
+
+                return (
+                  <div className="mb-4 p-3 bg-emerald-50/90 dark:bg-emerald-950/35 border border-emerald-200 dark:border-emerald-800 rounded-2xl flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-2 font-bold text-emerald-900 dark:text-emerald-200">
+                      <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+                      <span>
+                        Room #{currentRoom.roomCode.length > 8 ? currentRoom.roomCode.slice(0, 6).toUpperCase() : currentRoom.roomCode} · Live Match
+                      </span>
+                    </div>
+                    {selectedGame !== 'quiz' && selectedGame !== 'tank_battle' && currentRoom.status !== 'finished' && (
+                      <span
+                        className={`px-3 py-1 rounded-xl text-[11px] font-extrabold transition-colors ${
+                          isMyBannerTurn
+                            ? 'bg-emerald-500 text-white shadow-sm'
+                            : 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-300/60 dark:border-amber-800'
+                        }`}
+                      >
+                        {isMyBannerTurn ? 'Your Turn' : `${turnOwnerFirstName}'s Turn`}
+                      </span>
+                    )}
+                    <div className="flex items-center gap-2 text-slate-700 dark:text-slate-200 font-semibold">
+                      <span className="px-2 py-0.5 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                        P1: {p1Name}
+                      </span>
+                      <span className="text-slate-400 font-black">VS</span>
+                      <span className="px-2 py-0.5 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                        P2: {p2Name}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })()}
 
             {!(
               currentRoom &&
@@ -4472,11 +4565,27 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
                           : currentRoom.players[ludoTurn]?.name || LUDO_COLORS[ludoTurn].name
                         : LUDO_COLORS[ludoTurn].name}
                     </span>
-                    {gameMode !== 'ai' && currentRoom && (
-                      <span className="ml-1.5 text-[11px] font-semibold text-slate-400">
-                        ({ludoTurn === myLudoSeat ? 'Your Turn' : 'Waiting'})
-                      </span>
-                    )}
+                    {gameMode !== 'ai' && currentRoom && (() => {
+                      const turnPlayerName = (
+                        (currentRoom.players.length <= 2
+                          ? ludoTurn === 0
+                            ? currentRoom.players[0]?.name
+                            : currentRoom.players[1]?.name
+                          : currentRoom.players[ludoTurn]?.name) || LUDO_COLORS[ludoTurn].name
+                      ).split(' ')[0];
+                      const isMyTurn = ludoTurn === myLudoSeat;
+                      return (
+                        <span
+                          className={`ml-2 px-2 py-0.5 rounded-lg text-[11px] font-extrabold ${
+                            isMyTurn
+                              ? 'bg-emerald-500 text-white'
+                              : 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300'
+                          }`}
+                        >
+                          {isMyTurn ? 'Your Turn' : `${turnPlayerName}'s Turn`}
+                        </span>
+                      );
+                    })()}
                   </span>
                   <button
                     type="button"
@@ -4727,7 +4836,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
                           <span className="text-purple-500 ml-2">AI: {quizAiScore}</span>
                         ) : currentRoom ? (
                           currentRoom.players
-                            .filter((p) => p.id !== activePlayer.id)
+                            .filter((p) => !isSameUserId(p.id, activePlayer.id))
                             .map((opp) => (
                               <span key={opp.id} className="text-purple-500 ml-2">
                                 {opp.name.split(' ')[0]}: {quizMultiplayerScores[opp.id] ?? 0}
@@ -4786,7 +4895,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
                       gameMode !== 'ai' &&
                       selectedOption !== null &&
                       currentRoom.players.some(
-                        (p) => p.id !== activePlayer.id && quizAnswersByQ[quizIndex]?.[p.id] === undefined
+                        (p) => !isSameUserId(p.id, activePlayer.id) && quizAnswersByQ[quizIndex]?.[p.id] === undefined
                       ) && (
                         <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-[11px] font-semibold text-amber-800 dark:text-amber-200 text-center">
                           Waiting for opponent to answer Question {quizIndex + 1}...
@@ -4823,7 +4932,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
                         </div>
                       ) : currentRoom ? (
                         currentRoom.players
-                          .filter((p) => p.id !== activePlayer.id)
+                          .filter((p) => !isSameUserId(p.id, activePlayer.id))
                           .map((opp) => (
                             <div key={opp.id}>
                               <p className="text-[11px] text-slate-400">{opp.name.split(' ')[0]} Score</p>
@@ -4850,8 +4959,12 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
             {/* GAME 4: CHESS (Legal Moves, Highlights, Check/Checkmate) */}
             {/* ----------------------------------------------------------- */}
             {selectedGame === 'chess' && (() => {
+              const chessP1Id =
+                currentRoom?.hostId || currentRoom?.players[0]?.id || currentRoom?.player1Id || undefined;
+              const chessP2Id =
+                currentRoom?.guestId || currentRoom?.players[1]?.id || currentRoom?.player2Id || undefined;
               const myChessColor: 'white' | 'black' =
-                currentRoom && currentRoom.players[0]?.id !== activePlayer.id ? 'black' : 'white';
+                currentRoom && !isSameUserId(chessP1Id, activePlayer.id) ? 'black' : 'white';
               const isMyChessTurn =
                 chessStatus !== 'checkmate' &&
                 chessStatus !== 'stalemate' &&
@@ -4860,11 +4973,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
                   ? chessTurn === 'white'
                   : !currentRoom ||
                     (myChessColor === chessTurn &&
-                      isAuthorizedTurnActor(
-                        chessTurn === 'white'
-                          ? currentRoom.players[0]?.id
-                          : currentRoom.players[1]?.id
-                      )));
+                      isAuthorizedTurnActor(chessTurn === 'white' ? chessP1Id : chessP2Id)));
 
               return (
               <div className="max-w-md mx-auto flex flex-col items-center">
@@ -4909,15 +5018,21 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
                 </div>
 
                 {gameMode !== 'ai' && currentRoom && !chessWinner && (
-                  <p className="mb-2 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                  <span
+                    className={`mb-2 px-3 py-1 rounded-xl text-[11px] font-extrabold ${
+                      isMyChessTurn
+                        ? 'bg-emerald-500 text-white shadow-sm'
+                        : 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-300/60 dark:border-amber-800'
+                    }`}
+                  >
                     {isMyChessTurn
                       ? `Your Turn (${myChessColor === 'white' ? 'White ♔' : 'Black ♚'})`
-                      : `Waiting for ${
-                          chessTurn === 'white'
-                            ? currentRoom.players[0]?.name || 'White ♔'
-                            : currentRoom.players[1]?.name || 'Black ♚'
-                        }'s turn...`}
-                  </p>
+                      : `${(
+                          (chessTurn === 'white'
+                            ? currentRoom.players[0]?.name
+                            : currentRoom.players[1]?.name) || (chessTurn === 'white' ? 'White' : 'Black')
+                        ).split(' ')[0]}'s Turn`}
+                  </span>
                 )}
 
                 {chessStatus === 'check' && !chessWinner && (
@@ -5018,12 +5133,29 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
             {/* ----------------------------------------------------------- */}
             {/* GAME 5: SNAKE & LADDER (True Boustrophedon + SVG Snk/Ladder) */}
             {/* ----------------------------------------------------------- */}
-            {selectedGame === 'snake_ladder' && (
+            {selectedGame === 'snake_ladder' && (() => {
+              const slP1Id =
+                currentRoom?.hostId || currentRoom?.players[0]?.id || currentRoom?.player1Id || undefined;
+              const slP2Id =
+                currentRoom?.guestId || currentRoom?.players[1]?.id || currentRoom?.player2Id || undefined;
+              const isMySlTurn =
+                !slFinished &&
+                (gameMode === 'ai'
+                  ? slTurn === 'p1'
+                  : !currentRoom ||
+                    isAuthorizedTurnActor(slTurn === 'p1' ? slP1Id : slP2Id));
+              const slTurnOwnerName = (
+                (slTurn === 'p1'
+                  ? currentRoom?.players[0]?.name || 'Player 1'
+                  : currentRoom?.players[1]?.name || 'Player 2')
+              ).split(' ')[0];
+
+              return (
               <div className="max-w-md mx-auto flex flex-col items-center">
-                <div className="w-full mb-3 flex items-center justify-between text-xs font-bold px-1">
+                <div className="w-full mb-2 flex items-center justify-between text-xs font-bold px-1">
                   <span className={slTurn === 'p1' ? 'text-blue-600' : 'text-slate-400'}>
                     {currentRoom && gameMode !== 'ai'
-                      ? currentRoom.players[0]?.id === activePlayer.id
+                      ? isSameUserId(slP1Id, activePlayer.id)
                         ? 'You'
                         : currentRoom.players[0]?.name?.split(' ')[0] || 'P1'
                       : 'You'}{' '}
@@ -5041,12 +5173,24 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
                   <span className={slTurn === 'p2' ? 'text-amber-500' : 'text-slate-400'}>
                     {gameMode === 'ai'
                       ? 'AI'
-                      : currentRoom && currentRoom.players[1]?.id === activePlayer.id
+                      : currentRoom && isSameUserId(slP2Id, activePlayer.id)
                       ? 'You'
                       : currentRoom?.players[1]?.name?.split(' ')[0] || 'P2'}{' '}
                     ⭐: Sq {slPositions.p2}/100
                   </span>
                 </div>
+
+                {gameMode !== 'ai' && currentRoom && !slFinished && (
+                  <span
+                    className={`mb-2 px-3 py-1 rounded-xl text-[11px] font-extrabold ${
+                      isMySlTurn
+                        ? 'bg-emerald-500 text-white shadow-sm'
+                        : 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-300/60 dark:border-amber-800'
+                    }`}
+                  >
+                    {isMySlTurn ? 'Your Turn' : `${slTurnOwnerName}'s Turn`}
+                  </span>
+                )}
 
                 {/* 10x10 Boustrophedon Board with SVG Ladder & Snake overlay */}
                 <div className="relative w-full aspect-square max-w-[min(380px,calc(100vw-2.25rem),52dvh)] p-1.5 bg-slate-200 dark:bg-slate-800 rounded-2xl border-2 border-slate-300 dark:border-slate-700 select-none touch-manipulation">
@@ -5140,18 +5284,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
                   <button
                     type="button"
                     onClick={() => executeSnakeLadderRoll(slTurn, slPositions)}
-                    disabled={
-                      slRolling ||
-                      slFinished ||
-                      (gameMode === 'ai'
-                        ? slTurn === 'p2'
-                        : Boolean(currentRoom) &&
-                          !isAuthorizedTurnActor(
-                            slTurn === 'p1'
-                              ? currentRoom?.players[0]?.id || currentRoom?.player1Id || currentRoom?.hostId || undefined
-                              : currentRoom?.players[1]?.id || currentRoom?.player2Id || undefined
-                          ))
-                    }
+                    disabled={slRolling || slFinished || !isMySlTurn}
                     className="w-16 h-16 bg-white dark:bg-slate-900 border-2 border-emerald-500 rounded-2xl shadow-md flex items-center justify-center text-3xl font-black text-emerald-600 hover:scale-105 active:scale-95 disabled:opacity-50 transition-all"
                   >
                     {slDice}
@@ -5159,18 +5292,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
                   <button
                     type="button"
                     onClick={() => executeSnakeLadderRoll(slTurn, slPositions)}
-                    disabled={
-                      slRolling ||
-                      slFinished ||
-                      (gameMode === 'ai'
-                        ? slTurn === 'p2'
-                        : Boolean(currentRoom) &&
-                          !isAuthorizedTurnActor(
-                            slTurn === 'p1'
-                              ? currentRoom?.players[0]?.id || currentRoom?.player1Id || currentRoom?.hostId || undefined
-                              : currentRoom?.players[1]?.id || currentRoom?.player2Id || undefined
-                          ))
-                    }
+                    disabled={slRolling || slFinished || !isMySlTurn}
                     className="px-6 py-3 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-2xl text-xs font-bold shadow-md transition-colors min-h-[44px]"
                   >
                     {slFinished
@@ -5182,20 +5304,12 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
                       : currentRoom &&
                         !currentRoom.isOpenGroup &&
                         !currentRoom.guest &&
+                        !currentRoom.guestId &&
                         !currentRoom.player2Id &&
                         currentRoom.players.length < 2
                       ? 'Waiting for Friend to Join...'
-                      : currentRoom &&
-                        !isAuthorizedTurnActor(
-                          slTurn === 'p1'
-                            ? currentRoom.players[0]?.id || currentRoom.player1Id || currentRoom.hostId || undefined
-                            : currentRoom.players[1]?.id || currentRoom.player2Id || undefined
-                        )
-                      ? `Waiting for ${
-                          slTurn === 'p1'
-                            ? currentRoom.players[0]?.name || 'Player 1 (📍)'
-                            : currentRoom.players[1]?.name || 'Player 2 (⭐)'
-                        }'s turn...`
+                      : currentRoom && !isMySlTurn
+                      ? `Waiting for ${slTurnOwnerName}'s turn...`
                       : `Roll for ${
                           currentRoom
                             ? slTurn === 'p1'
@@ -5214,7 +5328,8 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
                   </div>
                 )}
               </div>
-            )}
+              );
+            })()}
 
             {/* ----------------------------------------------------------- */}
             {/* GAME 6: PHYSICS 2D CARROM */}
@@ -5233,7 +5348,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
                     bypassTurnGuard: Boolean(
                       currentRoomRef.current?.isBotMatch &&
                         typeof nextState?.byPlayerId === 'string' &&
-                        nextState.byPlayerId !== activePlayer.id
+                        !isSameUserId(nextState.byPlayerId, activePlayer.id)
                     ),
                     actorIdOverride:
                       typeof nextState?.byPlayerId === 'string' && nextState.byPlayerId
@@ -5335,6 +5450,41 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
                   });
                 }}
                 onOpenHostPanel={currentRoom ? () => setIsHostPanelOpen(true) : undefined}
+              />
+            )}
+
+            {/* ----------------------------------------------------------- */}
+            {/* GAME 9: TANK BATTLE 2D — CAPTURE FLAG                       */}
+            {/* ----------------------------------------------------------- */}
+            {selectedGame === 'tank_battle' && (
+              <TankBattleGame
+                gameMode={gameMode}
+                aiDifficulty={aiDifficulty}
+                currentRoom={currentRoom}
+                activePlayerId={activePlayer.id}
+                activePlayerName={activePlayer.name}
+                isWaitingSpectator={isWaitingSpectator}
+                syncedState={tankSyncedState}
+                onFastSync={(slice) => {
+                  if (currentRoomRef.current) {
+                    multiplayerSocket.sendMove(
+                      currentRoomRef.current.roomCode,
+                      'TANK_MOVE',
+                      slice
+                    );
+                  }
+                }}
+                onRequestRematch={() => resetTankBattleState(true)}
+                onMatchFinish={(outcome, summary, points) => {
+                  triggerGameAward('tank_battle', {
+                    gameId: 'tank_battle',
+                    gameName: 'Tank Battle 2D',
+                    mode: gameMode,
+                    outcome,
+                    pointsEarned: points,
+                    scoreSummary: summary,
+                  });
+                }}
               />
             )}
 
@@ -5464,10 +5614,10 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
           isActive={!!activeCallType && !!currentRoom}
           onEndCall={handleEndCall}
           callerName={
-            currentRoom.players.find((p) => p.id !== activePlayer.id)?.name || 'Opponent'
+            currentRoom.players.find((p) => !isSameUserId(p.id, activePlayer.id))?.name || 'Opponent'
           }
           callerAvatar={
-            currentRoom.players.find((p) => p.id !== activePlayer.id)?.avatar
+            currentRoom.players.find((p) => !isSameUserId(p.id, activePlayer.id))?.avatar
           }
         />
       )}

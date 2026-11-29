@@ -223,6 +223,31 @@ export function toCanonicalPhoneKey(phone: string): string {
   return normalizePhone10(phone);
 }
 
+/**
+ * Normalizes any user identifier or phone-backed ID for reliable equality comparisons
+ * across `+91` / whitespace / formatting differences while keeping UIDs exact.
+ */
+export function normalizeComparableUserId(id: string | undefined | null): string {
+  const trimmed = String(id || '').trim();
+  if (!trimmed) return '';
+  if (/^(?:phone:)?(?:\+?\d[\d\s\-()]{8,18}\d)$/i.test(trimmed)) {
+    const cleanPhone = normalizePhone10(trimmed.replace(/^phone:/i, ''));
+    if (cleanPhone.length === 10) {
+      return `phone:${cleanPhone}`;
+    }
+  }
+  return trimmed;
+}
+
+export function isSameUserId(
+  a: string | undefined | null,
+  b: string | undefined | null
+): boolean {
+  const na = normalizeComparableUserId(a);
+  const nb = normalizeComparableUserId(b);
+  return Boolean(na && nb && na === nb);
+}
+
 function isCloudTimestampExpired(ts: unknown, fallbackIso?: string): boolean {
   if (ts && typeof (ts as Timestamp).toMillis === 'function') {
     const ms = (ts as Timestamp).toMillis();
@@ -2136,8 +2161,10 @@ function parseRoomSnapshotData(data: Record<string, any>): MultiplayerRoom {
           ...(players[1]?.avatar ? { avatar: players[1].avatar } : {}),
         }
       : null;
+  const resolvedHostId = String(data.hostId || resolvedPlayer1Id || '');
+  const resolvedGuestId = String(data.guestId || resolvedPlayer2Id || '');
   const resolvedTurnUserId = String(
-    data.currentTurnUserId || data.currentTurn || resolvedPlayer1Id || ''
+    data.currentTurn || data.currentTurnUserId || resolvedHostId || resolvedPlayer1Id || ''
   );
   const resolvedScores: Record<string, number> | undefined =
     data.scores && typeof data.scores === 'object'
@@ -2155,7 +2182,8 @@ function parseRoomSnapshotData(data: Record<string, any>): MultiplayerRoom {
     roomId: resolvedRoomId,
     gameId: resolvedGameType,
     gameType: resolvedGameType,
-    hostId: String(data.hostId || resolvedPlayer1Id || ''),
+    hostId: resolvedHostId,
+    guestId: resolvedGuestId || null,
     host: resolvedHost,
     guest: resolvedGuest,
     player1: resolvedPlayer1Id,
@@ -2389,7 +2417,7 @@ export async function releasePreviousHostedRoom(
     const snap = await getDocsFromServer(q).catch(() => getDocs(q));
     snap.docs.forEach((d) => {
       const code = normalizeRoomId(d.id);
-      if (code && code !== cleanPreserve) {
+      if (code && code !== cleanPreserve && !code.startsWith('lobby_')) {
         codesToClean.add(code);
         docsByCode.set(code, d.data());
       }
@@ -2508,6 +2536,7 @@ export async function createFirestoreGameRoom(
       gameId,
       gameType: gameId,
       hostId: hostPlayer.id,
+      guestId: null,
       host: hostInfo,
       guest: null,
       player1: hostPlayer.id,
@@ -2561,6 +2590,7 @@ export async function createFirestoreGameRoom(
           gameId,
           gameType: gameId,
           hostId: hostPlayer.id,
+          guestId: null,
           host: hostInfo,
           guest: null,
           player1: hostPlayer.id,
@@ -2645,8 +2675,8 @@ export async function joinFirestoreGameRoom(
       const parsed = parseRoomSnapshotData(data);
       const currentWaiting = parsed.waitingPlayers || [];
       const alreadyJoined =
-        parsed.players.some((p) => p.id === player.id) ||
-        currentWaiting.some((p) => p.id === player.id);
+        parsed.players.some((p) => isSameUserId(p.id, player.id)) ||
+        currentWaiting.some((p) => isSameUserId(p.id, player.id));
       if (alreadyJoined) {
         return parsed;
       }
@@ -2672,18 +2702,21 @@ export async function joinFirestoreGameRoom(
         const nextPlayers = hasOpenActiveSeat ? [...parsed.players, newEntry] : parsed.players;
         const nextWaiting = hasOpenActiveSeat ? currentWaiting : [...currentWaiting, newEntry];
         const nextCount = Math.min(500, nextPlayers.length + nextWaiting.length);
+        const openHostId = nextPlayers[0]?.id || parsed.hostId;
+        const openGuestId = nextPlayers[1]?.id || null;
 
         tx.update(roomRef, {
           playersJson: JSON.stringify(nextPlayers),
           waitingPlayersJson: JSON.stringify(nextWaiting),
-          player1: nextPlayers[0]?.id || parsed.hostId,
-          player1Id: nextPlayers[0]?.id || parsed.hostId,
+          player1: openHostId,
+          player1Id: openHostId,
           player1Name: nextPlayers[0]?.name || parsed.player1Name || '',
-          player2: nextPlayers[1]?.id || null,
-          player2Id: nextPlayers[1]?.id || null,
+          player2: openGuestId,
+          player2Id: openGuestId,
           player2Name: nextPlayers[1]?.name || '',
           playerCount: nextCount,
-          hostId: parsed.hostId,
+          hostId: openHostId,
+          guestId: openGuestId,
           status: 'active',
           lastUpdated: serverTimestamp(),
           updatedAt: serverTimestamp(),
@@ -2692,11 +2725,13 @@ export async function joinFirestoreGameRoom(
         return {
           ...parsed,
           roomId: parsed.roomCode,
-          player1: nextPlayers[0]?.id || parsed.hostId,
-          player1Id: nextPlayers[0]?.id || parsed.hostId,
+          hostId: openHostId,
+          guestId: openGuestId,
+          player1: openHostId,
+          player1Id: openHostId,
           player1Name: nextPlayers[0]?.name || parsed.player1Name || '',
-          player2: nextPlayers[1]?.id || null,
-          player2Id: nextPlayers[1]?.id || null,
+          player2: openGuestId,
+          player2Id: openGuestId,
           player2Name: nextPlayers[1]?.name || '',
           status: 'active' as const,
           players: nextPlayers,
@@ -2757,7 +2792,7 @@ export async function joinFirestoreGameRoom(
         ...(p1Id ? { [p1Id]: Number(parsed.scores?.[p1Id] || 0) } : {}),
         ...(p2Id ? { [p2Id]: Number(parsed.scores?.[p2Id] || 0) } : {}),
       };
-      const firstTurnId = nextPlayers[0]?.id || parsed.hostId;
+      const firstTurnId = parsed.hostId || p1Id;
       const unifiedStartFields = isStarting
         ? buildUnifiedBoardAndMoveFields(nextGameState, 'GAME_START', player.id)
         : null;
@@ -2777,7 +2812,8 @@ export async function joinFirestoreGameRoom(
         player2AuthUid: p2AuthUid,
         player2Name: p2Name,
         playerCount: nextPlayers.length,
-        hostId: parsed.hostId,
+        hostId: p1Id,
+        guestId: p2Id || null,
         scores: mergedScores,
         winnerId: null,
         isDraw: false,
@@ -2799,6 +2835,8 @@ export async function joinFirestoreGameRoom(
         ...parsed,
         roomId: parsed.roomCode,
         gameType: parsed.gameId,
+        hostId: p1Id,
+        guestId: p2Id || null,
         host: hostInfo,
         guest: guestInfo,
         player1: p1Id,
@@ -2866,6 +2904,7 @@ function isPlayer2Unassigned(data: Record<string, any>, parsed: MultiplayerRoom)
   const rawP2Id = data.player2Id;
   const hasRawP2 =
     (typeof rawP2 === 'string' && rawP2.trim().length > 0) ||
+    Boolean(rawP2 && typeof rawP2 === 'object' && typeof rawP2.id === 'string' && rawP2.id.trim().length > 0) ||
     (typeof rawP2Id === 'string' && rawP2Id.trim().length > 0);
   const hasParsedP2 = Boolean(parsed.player2 && parsed.player2.trim().length > 0) || Boolean(parsed.player2Id && parsed.player2Id.trim().length > 0);
   return !hasRawP2 && !hasParsedP2 && parsed.players.length < 2;
@@ -3403,26 +3442,26 @@ export async function releasePublicQueueSlotIfOwner(
   roomCode?: string
 ): Promise<void> {
   if (!gameId || !playerId) return;
-  const slotId = `slot_${gameId}`;
-  const slotRef = doc(db, COL.matchmakingQueue, slotId);
+  const lobbyDocId = `lobby_${gameId}`;
+  const lobbyRef = doc(db, COL.gameRooms, lobbyDocId);
   try {
     await runTransaction(db, async (tx) => {
-      const snap = await tx.get(slotRef);
+      const snap = await tx.get(lobbyRef);
       if (!snap.exists()) return;
       const data = snap.data();
-      const ownsSlot = data.playerId === playerId && data.status === 'waiting';
-      const matchesRoom = !roomCode || String(data.matchedRoomCode || '') === roomCode;
+      const ownsSlot =
+        (data.player1Id === playerId || data.playerId === playerId) && data.status === 'waiting';
+      const activeId = String(data.activeRoomId || data.matchedRoomCode || '');
+      const matchesRoom = !roomCode || activeId === roomCode;
       if (ownsSlot && matchesRoom) {
-        tx.update(slotRef, {
+        tx.update(lobbyRef, {
           status: 'matched',
-          matchedRoomCode: '',
-          matchedWithId: '',
-          updatedAt: serverTimestamp(),
+          matchedAt: Date.now(),
         });
       }
     });
   } catch {
-    // Best-effort slot release
+    // Best-effort lobby slot release
   }
   await leaveMatchmakingQueue(playerId).catch(() => {});
 }
@@ -3455,10 +3494,10 @@ export async function tryAtomicallyJoinWaitingRoom(
       parsed.status !== 'waiting' ||
       !isPlayer2Unassigned(data, parsed) ||
       isRoomDocStale(data, PUBLIC_QUEUE_STALE_MS) ||
-      parsed.player1Id === player.id ||
-      parsed.player1 === player.id ||
-      parsed.hostId === player.id ||
-      parsed.players.some((p) => p.id === player.id)
+      isSameUserId(parsed.player1Id, player.id) ||
+      isSameUserId(parsed.player1, player.id) ||
+      isSameUserId(parsed.hostId, player.id) ||
+      parsed.players.some((p) => isSameUserId(p.id, player.id))
     ) {
       return null;
     }
@@ -3515,7 +3554,8 @@ export async function tryAtomicallyJoinWaitingRoom(
       player2AuthUid: joinedPlayer2AuthUid,
       player2Name: joinedPlayer2Name,
       playerCount: nextPlayers.length,
-      hostId: parsed.hostId,
+      hostId: joinedPlayer1Id,
+      guestId: joinedPlayer2Id,
       isPublicMatch: true,
       scores: initialScores,
       winnerId: null,
@@ -3544,6 +3584,8 @@ export async function tryAtomicallyJoinWaitingRoom(
       roomCode: cleanCode,
       roomId: cleanCode,
       gameType: gameId,
+      hostId: joinedPlayer1Id,
+      guestId: joinedPlayer2Id,
       host: hostInfo,
       guest: guestInfo,
       player1: joinedPlayer1Id,
@@ -3570,6 +3612,19 @@ export async function tryAtomicallyJoinWaitingRoom(
   });
 }
 
+function generateSixCharMatchRoomId(attempt = 0): string {
+  if (attempt < 3) {
+    const digits = Math.floor(100 + Math.random() * 900);
+    return `JIT${digits}`;
+  }
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let suffix = '';
+  for (let i = 0; i < 3; i++) {
+    suffix += alphabet[Math.floor(Math.random() * alphabet.length)];
+  }
+  return `JIT${suffix}`;
+}
+
 export async function quickMatchFirestoreRoom(
   gameId: string,
   maxPlayers: number,
@@ -3578,204 +3633,218 @@ export async function quickMatchFirestoreRoom(
   const safeMax = Math.min(4, Math.max(2, maxPlayers || 2));
   const cleanName = (player.name || 'JIT Player').slice(0, 80);
   const cleanAvatar = sanitizeRoomAvatarUrl(player.avatar);
-  const slotId = `slot_${gameId}`;
-  const slotRef = doc(db, COL.matchmakingQueue, slotId);
+  const lobbyDocId = `lobby_${gameId}`;
+  const lobbyRef = doc(db, COL.gameRooms, lobbyDocId);
 
-  // Release any prior orphaned rooms hosted by this user & ensure server clock is calibrated for accurate 2-minute window checks
+  // Release any prior orphaned rooms hosted by this user
   await releasePreviousHostedRoom(player.id).catch(() => {});
-  if (!hasCalibratedServerClock) {
-    await syncServerClockWithTicket(player, gameId).catch(() => {});
-  } else {
-    void syncServerClockWithTicket(player, gameId);
-  }
+
+  // Direct single-doc check on jitgroup_games/lobby_${selectedGame} (zero composite indexes required)
+  await getDocFromServer(lobbyRef).catch(() => getDoc(lobbyRef)).catch(() => null);
 
   let lastErr: any = null;
   for (let attempt = 0; attempt < 6; attempt++) {
-    // 1. Query Firestore for existing open waiting rooms (gameType == selectedGame, status == 'waiting', player1.id != currentUser.id, within last 2 minutes)
-    const waitingCandidates = await listWaitingQuickMatchRooms(gameId, '', player.id).catch(() => []);
-    for (const candidate of waitingCandidates) {
-      try {
-        const joined = await tryAtomicallyJoinWaitingRoom(candidate.roomCode, gameId, player);
-        if (joined) {
-          await leaveMatchmakingQueue(player.id).catch(() => {});
-          setStoredHostedRoomCode(player.id, null);
-          return { room: joined, matchedExisting: true };
-        }
-      } catch {
-        // Claimed concurrently; try next open waiting room or transaction check below
-      }
-    }
-
-    // 2. Atomic Firestore creation with unique auto-generated room ID: doc(collection(db, COL.gameRooms))
-    const autoRoomRef = doc(collection(db, COL.gameRooms));
-    const generatedRoomId = autoRoomRef.id;
+    const candidateRoomId = generateSixCharMatchRoomId(attempt);
+    const newRoomRef = doc(db, COL.gameRooms, candidateRoomId);
 
     try {
       const result = await runTransaction(db, async (tx) => {
-        const slotSnap = await tx.get(slotRef);
-        const slotData = slotSnap.exists() ? slotSnap.data() : null;
-        const slotRoomId = normalizeRoomId(slotData ? String(slotData.matchedRoomCode || '') : '');
-        const slotNotStale =
-          Boolean(slotData) && !isRoomDocStale(slotData || {}, PUBLIC_QUEUE_STALE_MS);
+        const nowMs = Date.now();
+        const lobbySnap = await tx.get(lobbyRef);
+        const lobbyData = lobbySnap.exists() ? lobbySnap.data() : null;
+        const lobbyStatus = String(lobbyData?.status || '');
+        const lobbyPlayer1Id = String(lobbyData?.player1Id || lobbyData?.player1?.id || '');
+        const lobbyActiveRoomId = normalizeRoomId(String(lobbyData?.activeRoomId || ''));
+        const lobbyCreatedAtMs =
+          typeof lobbyData?.createdAt === 'number' && Number.isFinite(lobbyData.createdAt)
+            ? lobbyData.createdAt
+            : lobbyData?.createdAt && typeof lobbyData.createdAt.toMillis === 'function'
+            ? lobbyData.createdAt.toMillis()
+            : 0;
+        const isLobbyWithinWindow =
+          lobbyCreatedAtMs > 0 &&
+          nowMs - lobbyCreatedAtMs <= PUBLIC_QUEUE_STALE_MS &&
+          lobbyCreatedAtMs - nowMs <= 60_000;
 
-        if (slotData && slotData.status === 'waiting' && slotData.gameId === gameId && slotRoomId && slotNotStale) {
-          const waitingRoomRef = doc(db, COL.gameRooms, slotRoomId);
-          const waitingRoomSnap = await tx.get(waitingRoomRef);
-          if (waitingRoomSnap.exists()) {
-            const rawWaitingData = waitingRoomSnap.data();
-            const parsedWaiting = parseRoomSnapshotData(rawWaitingData);
-            if (
-              String(slotData.playerId || '') === player.id &&
-              !parsedWaiting.isOpenGroup &&
-              parsedWaiting.gameId === gameId &&
-              parsedWaiting.status === 'waiting' &&
-              parsedWaiting.players.some((p) => p.id === player.id)
-            ) {
-              tx.update(waitingRoomRef, {
-                lastUpdated: serverTimestamp(),
-                updatedAt: serverTimestamp(),
-              });
-              tx.update(slotRef, { updatedAt: serverTimestamp() });
-              return {
-                matchedExisting: false,
-                room: parsedWaiting,
-              };
-            }
+        const canAttemptJoinLobbyRoom = Boolean(
+          lobbyData &&
+            lobbyStatus === 'waiting' &&
+            lobbyPlayer1Id &&
+            !isSameUserId(lobbyPlayer1Id, player.id) &&
+            lobbyActiveRoomId &&
+            isLobbyWithinWindow
+        );
 
-            const canForceJoin =
-              String(slotData.playerId || '') !== player.id &&
-              rawWaitingData.isPublicMatch !== false &&
-              !parsedWaiting.isOpenGroup &&
-              parsedWaiting.gameId === gameId &&
-              parsedWaiting.status === 'waiting' &&
-              isPlayer2Unassigned(rawWaitingData, parsedWaiting) &&
-              parsedWaiting.player1Id !== player.id &&
-              parsedWaiting.player1 !== player.id &&
-              parsedWaiting.hostId !== player.id &&
-              !parsedWaiting.players.some((p) => p.id === player.id) &&
-              !isRoomDocStale(rawWaitingData, PUBLIC_QUEUE_STALE_MS);
+        let targetRoomSnap: any = null;
+        let targetRoomRef: any = null;
+        if (canAttemptJoinLobbyRoom) {
+          targetRoomRef = doc(db, COL.gameRooms, lobbyActiveRoomId);
+          targetRoomSnap = await tx.get(targetRoomRef);
+        }
 
-            if (canForceJoin) {
-              const startId = `start_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-              const hostPlayer = parsedWaiting.players[0];
-              const seatColors = ['Red', 'Yellow', 'Green', 'Blue'];
-              const nextPlayers: RoomPlayer[] = [
-                ...parsedWaiting.players,
-                {
-                  id: player.id,
-                  ...(auth.currentUser?.uid ? { authUid: auth.currentUser.uid } : {}),
-                  name: cleanName,
-                  avatar: cleanAvatar,
-                  isHost: false,
-                  isReady: true,
-                  color: seatColors[parsedWaiting.players.length % seatColors.length],
-                  joinedAtMs: Date.now(),
-                },
-              ];
-              const joinedPlayer1Id = hostPlayer?.id || parsedWaiting.hostId;
-              const joinedPlayer1Name = hostPlayer?.name || parsedWaiting.player1Name || 'Player 1';
-              const joinedPlayer1AuthUid = hostPlayer?.authUid || parsedWaiting.player1AuthUid || null;
-              const joinedPlayer2Id = nextPlayers[1]?.id || player.id;
-              const joinedPlayer2Name = nextPlayers[1]?.name || cleanName;
-              const joinedPlayer2AuthUid = nextPlayers[1]?.authUid || auth.currentUser?.uid || null;
-              const nextStatus: MultiplayerRoom['status'] = 'playing';
-              const hostObj = {
-                id: joinedPlayer1Id,
-                name: joinedPlayer1Name,
-                symbol: 'X' as const,
-                avatar: hostPlayer?.avatar || parsedWaiting.host?.avatar || '',
-              };
-              const guestObj = {
-                id: joinedPlayer2Id,
-                name: joinedPlayer2Name,
-                symbol: 'O' as const,
-                avatar: cleanAvatar,
-              };
-              const initialScores: Record<string, number> = {
-                [joinedPlayer1Id]: 0,
-                [joinedPlayer2Id]: 0,
-              };
-              const updatedGameState = buildInitialGameStateForGame(
-                gameId,
-                startId,
-                parsedWaiting.gameState || {}
-              );
-              const unifiedForceJoin = buildUnifiedBoardAndMoveFields(updatedGameState, 'GAME_START', player.id);
-
-              tx.update(waitingRoomRef, {
-                roomId: slotRoomId,
-                gameType: gameId,
-                playersJson: JSON.stringify(nextPlayers),
-                host: hostObj,
-                guest: guestObj,
-                player1: joinedPlayer1Id,
-                player1Id: joinedPlayer1Id,
-                player1AuthUid: joinedPlayer1AuthUid,
-                player1Name: joinedPlayer1Name,
-                player2: joinedPlayer2Id,
-                player2Id: joinedPlayer2Id,
-                player2AuthUid: joinedPlayer2AuthUid,
-                player2Name: joinedPlayer2Name,
-                playerCount: nextPlayers.length,
-                hostId: parsedWaiting.hostId,
-                isPublicMatch: true,
-                scores: initialScores,
-                winnerId: null,
-                isDraw: false,
-                status: nextStatus,
-                gameStateJson: JSON.stringify(updatedGameState),
-                ...unifiedForceJoin,
-                moveAction: 'GAME_START',
-                currentTurn: joinedPlayer1Id,
-                currentTurnUserId: joinedPlayer1Id,
-                lastUpdated: serverTimestamp(),
-                updatedAt: serverTimestamp(),
-              });
-
-              tx.update(slotRef, {
-                status: 'matched',
-                matchedRoomCode: slotRoomId,
-                matchedWithId: player.id,
-                updatedAt: serverTimestamp(),
-              });
-
-              return {
-                matchedExisting: true,
-                room: {
-                  ...parsedWaiting,
-                  roomCode: slotRoomId,
-                  roomId: slotRoomId,
-                  gameType: gameId,
-                  host: hostObj,
-                  guest: guestObj,
-                  player1: joinedPlayer1Id,
-                  player1Id: joinedPlayer1Id,
-                  player1AuthUid: joinedPlayer1AuthUid,
-                  player1Name: joinedPlayer1Name,
-                  player2: joinedPlayer2Id,
-                  player2Id: joinedPlayer2Id,
-                  player2AuthUid: joinedPlayer2AuthUid,
-                  player2Name: joinedPlayer2Name,
-                  isPublicMatch: true,
-                  scores: initialScores,
-                  winnerId: null,
-                  isDraw: false,
-                  status: nextStatus,
-                  players: nextPlayers,
-                  boardState: updatedGameState,
-                  gameState: updatedGameState,
-                  diceRoll: unifiedForceJoin.diceRoll,
-                  lastMove: unifiedForceJoin.lastMove,
-                  currentTurn: joinedPlayer1Id,
-                  currentTurnUserId: joinedPlayer1Id,
-                } as MultiplayerRoom,
-              };
-            }
+        // Check candidate room doc BEFORE any writes (Firestore transaction requirement)
+        let shouldJoinExisting = false;
+        let parsedWaiting: MultiplayerRoom | null = null;
+        if (targetRoomSnap && targetRoomSnap.exists()) {
+          const rawWaitingData = targetRoomSnap.data();
+          const parsedCandidate = parseRoomSnapshotData(rawWaitingData);
+          if (
+            rawWaitingData.isPublicMatch !== false &&
+            !parsedCandidate.isOpenGroup &&
+            (parsedCandidate.gameType === gameId || parsedCandidate.gameId === gameId) &&
+            parsedCandidate.status === 'waiting' &&
+            isPlayer2Unassigned(rawWaitingData, parsedCandidate) &&
+            !isSameUserId(parsedCandidate.player1Id, player.id) &&
+            !isSameUserId(parsedCandidate.hostId, player.id) &&
+            !parsedCandidate.players.some((p) => isSameUserId(p.id, player.id))
+          ) {
+            shouldJoinExisting = true;
+            parsedWaiting = parsedCandidate;
           }
         }
 
-        // Only create a brand new waiting room (auto-generated Firestore ID) if zero waiting rooms exist
-        const nowMs = Date.now();
+        if (shouldJoinExisting && parsedWaiting && targetRoomRef) {
+          const startId = `start_${nowMs}_${Math.random().toString(36).slice(2, 6)}`;
+          const hostPlayer = parsedWaiting.players[0];
+          const seatColors = ['Red', 'Yellow', 'Green', 'Blue'];
+          const nextPlayers: RoomPlayer[] = [
+            ...parsedWaiting.players,
+            {
+              id: player.id,
+              ...(auth.currentUser?.uid ? { authUid: auth.currentUser.uid } : {}),
+              name: cleanName,
+              avatar: cleanAvatar,
+              isHost: false,
+              isReady: true,
+              color: seatColors[parsedWaiting.players.length % seatColors.length],
+              joinedAtMs: nowMs,
+            },
+          ];
+          const joinedPlayer1Id = hostPlayer?.id || parsedWaiting.player1Id || parsedWaiting.hostId;
+          const joinedPlayer1Name = hostPlayer?.name || parsedWaiting.player1Name || 'Player 1';
+          const joinedPlayer1AuthUid = hostPlayer?.authUid || parsedWaiting.player1AuthUid || null;
+          const joinedPlayer2Id = nextPlayers[1]?.id || player.id;
+          const joinedPlayer2Name = nextPlayers[1]?.name || cleanName;
+          const joinedPlayer2AuthUid = nextPlayers[1]?.authUid || auth.currentUser?.uid || null;
+          const nextStatus: MultiplayerRoom['status'] = 'playing';
+          const hostObj: RoomParticipantInfo = {
+            id: joinedPlayer1Id,
+            name: joinedPlayer1Name,
+            symbol: 'X',
+            avatar: hostPlayer?.avatar || parsedWaiting.host?.avatar || '',
+          };
+          const guestObj: RoomParticipantInfo = {
+            id: joinedPlayer2Id,
+            name: joinedPlayer2Name,
+            symbol: 'O',
+            avatar: cleanAvatar,
+          };
+          const player2Obj = {
+            id: joinedPlayer2Id,
+            name: joinedPlayer2Name,
+            avatar: cleanAvatar,
+          };
+          const initialScores: Record<string, number> = {
+            [joinedPlayer1Id]: 0,
+            [joinedPlayer2Id]: 0,
+          };
+          const updatedGameState = buildInitialGameStateForGame(
+            gameId,
+            startId,
+            parsedWaiting.gameState || {}
+          );
+          const unifiedJoin = buildUnifiedBoardAndMoveFields(updatedGameState, 'GAME_START', player.id);
+
+          tx.update(targetRoomRef, {
+            roomId: lobbyActiveRoomId,
+            roomCode: lobbyActiveRoomId,
+            gameId,
+            gameType: gameId,
+            playersJson: JSON.stringify(nextPlayers),
+            host: hostObj,
+            guest: guestObj,
+            player1Id: joinedPlayer1Id,
+            player1AuthUid: joinedPlayer1AuthUid,
+            player1Name: joinedPlayer1Name,
+            player2: player2Obj,
+            player2Id: joinedPlayer2Id,
+            player2AuthUid: joinedPlayer2AuthUid,
+            player2Name: joinedPlayer2Name,
+            playerCount: nextPlayers.length,
+            hostId: joinedPlayer1Id,
+            guestId: joinedPlayer2Id,
+            isPublicMatch: true,
+            scores: initialScores,
+            winnerId: null,
+            isDraw: false,
+            status: nextStatus,
+            gameStateJson: JSON.stringify(updatedGameState),
+            ...unifiedJoin,
+            moveAction: 'GAME_START',
+            currentTurn: joinedPlayer1Id,
+            currentTurnUserId: joinedPlayer1Id,
+            lastUpdated: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+
+          tx.set(lobbyRef, {
+            activeRoomId: lobbyActiveRoomId,
+            status: 'matched',
+            player1Id: joinedPlayer1Id,
+            player2Id: joinedPlayer2Id,
+            createdAt: lobbyCreatedAtMs || nowMs,
+            matchedAt: nowMs,
+          });
+
+          return {
+            matchedExisting: true,
+            room: {
+              ...parsedWaiting,
+              roomCode: lobbyActiveRoomId,
+              roomId: lobbyActiveRoomId,
+              gameId,
+              gameType: gameId,
+              hostId: joinedPlayer1Id,
+              guestId: joinedPlayer2Id,
+              host: hostObj,
+              guest: guestObj,
+              player1: joinedPlayer1Id,
+              player1Id: joinedPlayer1Id,
+              player1AuthUid: joinedPlayer1AuthUid,
+              player1Name: joinedPlayer1Name,
+              player2: joinedPlayer2Id,
+              player2Id: joinedPlayer2Id,
+              player2AuthUid: joinedPlayer2AuthUid,
+              player2Name: joinedPlayer2Name,
+              isPublicMatch: true,
+              scores: initialScores,
+              winnerId: null,
+              isDraw: false,
+              status: nextStatus,
+              players: nextPlayers,
+              boardState: updatedGameState,
+              gameState: updatedGameState,
+              diceRoll: unifiedJoin.diceRoll,
+              lastMove: unifiedJoin.lastMove,
+              currentTurn: joinedPlayer1Id,
+              currentTurnUserId: joinedPlayer1Id,
+            } as MultiplayerRoom,
+          };
+        }
+
+        // Otherwise create a brand new 6-character match room and claim jitgroup_games/lobby_${gameId}
+        const existingCandidateSnap = await tx.get(newRoomRef);
+        if (existingCandidateSnap.exists()) {
+          const existingData = existingCandidateSnap.data();
+          const canRecycleCandidate =
+            existingData.status === 'finished' ||
+            isSameUserId(existingData.hostId, player.id) ||
+            isRoomDocStale(existingData, PRIVATE_ROOM_STALE_MS);
+          if (!canRecycleCandidate) {
+            throw new Error('ROOM_CODE_COLLISION');
+          }
+        }
+
         const hostAuthUid = auth.currentUser?.uid || null;
         const hostEntry: RoomPlayer = {
           id: player.id,
@@ -3787,13 +3856,23 @@ export async function quickMatchFirestoreRoom(
           color: 'Red',
           joinedAtMs: nowMs,
         };
+        const player1Obj = {
+          id: player.id,
+          name: cleanName,
+          avatar: cleanAvatar,
+        };
         const initialPlayers = [hostEntry];
         const initialWaitBoard = buildInitialGameStateForGame(gameId, `wait_${nowMs}`);
-        const unifiedWaitFields = buildUnifiedBoardAndMoveFields(initialWaitBoard, 'ROOM_CREATED', player.id, null);
+        const unifiedWaitFields = buildUnifiedBoardAndMoveFields(
+          initialWaitBoard,
+          'ROOM_CREATED',
+          player.id,
+          null
+        );
 
-        tx.set(autoRoomRef, {
-          roomCode: generatedRoomId,
-          roomId: generatedRoomId,
+        tx.set(newRoomRef, {
+          roomCode: candidateRoomId,
+          roomId: candidateRoomId,
           gameId,
           gameType: gameId,
           host: {
@@ -3804,7 +3883,8 @@ export async function quickMatchFirestoreRoom(
           },
           guest: null,
           hostId: player.id,
-          player1: player.id,
+          guestId: null,
+          player1: player1Obj,
           player1Id: player.id,
           player1AuthUid: hostAuthUid,
           player1Name: cleanName,
@@ -3838,42 +3918,29 @@ export async function quickMatchFirestoreRoom(
           lastUpdated: serverTimestamp(),
         });
 
-        if (slotSnap.exists()) {
-          tx.update(slotRef, {
-            playerId: player.id,
-            playerName: cleanName,
-            playerAvatar: cleanAvatar,
-            gameId,
-            status: 'waiting',
-            matchedRoomCode: generatedRoomId,
-            matchedWithId: '',
-            joinedAtMs: nowMs,
-            updatedAt: serverTimestamp(),
-          });
-        } else {
-          tx.set(slotRef, {
-            id: slotId,
-            playerId: player.id,
-            playerName: cleanName,
-            playerAvatar: cleanAvatar,
-            gameId,
-            status: 'waiting',
-            matchedRoomCode: generatedRoomId,
-            matchedWithId: '',
-            joinedAtMs: nowMs,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        }
+        tx.set(lobbyRef, {
+          activeRoomId: candidateRoomId,
+          status: 'waiting',
+          player1Id: player.id,
+          createdAt: nowMs,
+        });
 
         return {
           matchedExisting: false,
           room: {
-            roomCode: generatedRoomId,
-            roomId: generatedRoomId,
+            roomCode: candidateRoomId,
+            roomId: candidateRoomId,
             gameId,
             gameType: gameId,
             hostId: player.id,
+            guestId: null,
+            host: {
+              id: player.id,
+              name: cleanName,
+              symbol: 'X',
+              avatar: cleanAvatar,
+            },
+            guest: null,
             player1: player.id,
             player1Id: player.id,
             player1AuthUid: hostAuthUid,
@@ -3897,6 +3964,7 @@ export async function quickMatchFirestoreRoom(
             boardState: initialWaitBoard,
             gameState: initialWaitBoard,
             currentTurn: player.id,
+            currentTurnUserId: player.id,
             diceRoll: null,
             lastMove: unifiedWaitFields.lastMove,
             messages: [],
@@ -3914,11 +3982,14 @@ export async function quickMatchFirestoreRoom(
       return result;
     } catch (err: any) {
       lastErr = err;
+      if (err?.message === 'ROOM_CODE_COLLISION' && attempt < 5) {
+        continue;
+      }
       if (err?.code === 'permission-denied' && attempt < 5) {
         continue;
       }
       if (err?.code === 'permission-denied') {
-        handleFirestoreError(err, OperationType.WRITE, `matchmakingQueue/${slotId}`);
+        handleFirestoreError(err, OperationType.WRITE, `gameRooms/${lobbyDocId}`);
       }
       throw err;
     }
@@ -3940,14 +4011,14 @@ export async function activateDemoOpponentInRoom(
   if (!cleanCode || !botPlayer?.id) return null;
 
   const roomRef = doc(db, COL.gameRooms, cleanCode);
-  const slotRef = doc(db, COL.matchmakingQueue, `slot_${gameId}`);
+  const lobbyRef = doc(db, COL.gameRooms, `lobby_${gameId}`);
   const cleanBotName = (botPlayer.name || 'Campus Player').slice(0, 80);
   const cleanBotAvatar = sanitizeRoomAvatarUrl(botPlayer.avatar);
 
   try {
     return await runTransaction(db, async (tx) => {
       const snap = await tx.get(roomRef);
-      const slotSnap = await tx.get(slotRef);
+      const lobbySnap = await tx.get(lobbyRef);
       if (!snap.exists()) return null;
 
       const data = snap.data();
@@ -3968,6 +4039,11 @@ export async function activateDemoOpponentInRoom(
         isReady: true,
         color: 'Yellow',
         joinedAtMs: Date.now(),
+      };
+      const botPlayerObj = {
+        id: botPlayer.id,
+        name: cleanBotName,
+        avatar: cleanBotAvatar,
       };
       const nextPlayers = [...parsed.players, botEntry];
       const startId = `start_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -3996,16 +4072,16 @@ export async function activateDemoOpponentInRoom(
         playersJson: JSON.stringify(nextPlayers),
         host: hostInfo,
         guest: guestInfo,
-        player1: joinedPlayer1Id,
         player1Id: joinedPlayer1Id,
         player1AuthUid: joinedPlayer1AuthUid,
         player1Name: joinedPlayer1Name,
-        player2: botPlayer.id,
+        player2: botPlayerObj,
         player2Id: botPlayer.id,
         player2AuthUid: null,
         player2Name: cleanBotName,
         playerCount: nextPlayers.length,
-        hostId: parsed.hostId,
+        hostId: joinedPlayer1Id,
+        guestId: botPlayer.id,
         isPublicMatch: true,
         isBotMatch: true,
         scores: initialScores,
@@ -4021,12 +4097,14 @@ export async function activateDemoOpponentInRoom(
         updatedAt: serverTimestamp(),
       });
 
-      if (slotSnap.exists() && slotSnap.data().matchedRoomCode === cleanCode) {
-        tx.update(slotRef, {
+      if (
+        lobbySnap.exists() &&
+        String(lobbySnap.data().activeRoomId || '') === cleanCode
+      ) {
+        tx.update(lobbyRef, {
           status: 'matched',
-          matchedRoomCode: cleanCode,
-          matchedWithId: botPlayer.id,
-          updatedAt: serverTimestamp(),
+          player2Id: botPlayer.id,
+          matchedAt: Date.now(),
         });
       }
 
@@ -4035,6 +4113,8 @@ export async function activateDemoOpponentInRoom(
         roomCode: cleanCode,
         roomId: cleanCode,
         gameType: gameId,
+        hostId: joinedPlayer1Id,
+        guestId: botPlayer.id,
         host: hostInfo,
         guest: guestInfo,
         player1: joinedPlayer1Id,
@@ -4200,6 +4280,24 @@ function buildInitialGameStateForGame(
       moveSeq: 0,
     };
   }
+  if (gameId === 'tank_battle') {
+    return {
+      tanks: {},
+      shots: {},
+      bots: {},
+      botShots: [],
+      broken: {},
+      powerUps: [],
+      claimedPowerUps: {},
+      botHits: {},
+      flagUnlocked: false,
+      winnerId: null,
+      winnerName: null,
+      finished: false,
+      _startId: startId,
+      moveSeq: 0,
+    };
+  }
   return { ...existing, _startId: startId, moveSeq: 0 };
 }
 
@@ -4214,13 +4312,19 @@ export async function startFirestoreGameRoom(
   try {
     const roomRef = doc(db, COL.gameRooms, cleanCode);
     const snap = await getDoc(roomRef).catch(() => null);
-    const gameId = snap?.exists() ? String(snap.data().gameType || snap.data().gameId || '') : '';
+    const rawSnapData = snap?.exists() ? snap.data() : null;
+    const gameId = rawSnapData ? String(rawSnapData.gameType || rawSnapData.gameId || '') : '';
+    const parsedExisting = rawSnapData ? parseRoomSnapshotData(rawSnapData) : null;
     const hydratedState = buildInitialGameStateForGame(gameId, startId, initialGameState);
     const unified = buildUnifiedBoardAndMoveFields(hydratedState, 'GAME_START', firstTurnId);
-    const turnId = String(firstTurnId || '').slice(0, 64);
+    const resolvedHost = parsedExisting?.hostId || parsedExisting?.player1Id || firstTurnId || '';
+    const resolvedGuest = parsedExisting?.guestId || parsedExisting?.player2Id || null;
+    const turnId = String(firstTurnId || resolvedHost || '').slice(0, 64);
     await updateDoc(roomRef, {
       status: 'playing',
       gameType: gameId || 'tictactoe',
+      ...(resolvedHost ? { hostId: resolvedHost } : {}),
+      guestId: resolvedGuest,
       gameStateJson: JSON.stringify(hydratedState),
       ...unified,
       winnerId: null,
@@ -4399,6 +4503,105 @@ export async function pushFirestoreQuizAnswer(
     }
     console.warn('Firestore pushQuizAnswer notice:', err);
     return null;
+  }
+}
+
+export async function pushFirestoreTankSlice(
+  roomCode: string,
+  params: {
+    actorId: string;
+    myTank?: Record<string, any>;
+    myShots?: Array<Record<string, any>>;
+    newlyBrokenTiles?: string[];
+    claimedPowerUpId?: string;
+    botHits?: Record<string, number>;
+    hostWorld?: {
+      bots?: Record<string, any>;
+      botShots?: Array<Record<string, any>>;
+      powerUps?: Array<Record<string, any>>;
+      flagUnlocked?: boolean;
+    };
+    winnerId?: string | null;
+    winnerName?: string | null;
+    finished?: boolean;
+  }
+): Promise<void> {
+  const cleanCode = normalizeRoomId(roomCode);
+  if (!cleanCode) return;
+  const safeActorKey = String(params.actorId || 'player')
+    .replace(/[^A-Za-z0-9_-]/g, '_')
+    .slice(0, 48);
+  const nowMs = Date.now();
+  const moveId = `tank_${safeActorKey}_${nowMs}_${Math.random().toString(36).slice(2, 5)}`;
+
+  const patch: Record<string, any> = {
+    moveAction: 'TANK_MOVE',
+    'boardState.moveId': moveId,
+    'boardState.byPlayerId': params.actorId,
+    'boardState.timestamp': nowMs,
+    lastUpdated: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  if (params.myTank) {
+    patch[`boardState.tanks.${safeActorKey}`] = toFirestoreSafeValue(params.myTank, false);
+  }
+  if (params.myShots !== undefined) {
+    patch[`boardState.shots.${safeActorKey}`] = toFirestoreSafeValue(params.myShots, false);
+  }
+  if (params.newlyBrokenTiles && params.newlyBrokenTiles.length > 0) {
+    for (const tileKey of params.newlyBrokenTiles.slice(0, 24)) {
+      const cleanTile = String(tileKey).replace(/[^A-Za-z0-9_-]/g, '');
+      if (cleanTile) {
+        patch[`boardState.broken.${cleanTile}`] = true;
+      }
+    }
+  }
+  if (params.claimedPowerUpId) {
+    const cleanPu = String(params.claimedPowerUpId).replace(/[^A-Za-z0-9_-]/g, '');
+    if (cleanPu) {
+      patch[`boardState.claimedPowerUps.${cleanPu}`] = safeActorKey;
+    }
+  }
+  if (params.botHits) {
+    for (const [hitId, dmg] of Object.entries(params.botHits)) {
+      const cleanHit = String(hitId).replace(/[^A-Za-z0-9_-]/g, '');
+      if (cleanHit && Number.isFinite(dmg)) {
+        patch[`boardState.botHits.${cleanHit}`] = dmg;
+      }
+    }
+  }
+  if (params.hostWorld) {
+    if (params.hostWorld.bots !== undefined) {
+      patch['boardState.bots'] = toFirestoreSafeValue(params.hostWorld.bots, false);
+    }
+    if (params.hostWorld.botShots !== undefined) {
+      patch['boardState.botShots'] = toFirestoreSafeValue(params.hostWorld.botShots, false);
+    }
+    if (params.hostWorld.powerUps !== undefined) {
+      patch['boardState.powerUps'] = toFirestoreSafeValue(params.hostWorld.powerUps, false);
+    }
+    if (typeof params.hostWorld.flagUnlocked === 'boolean') {
+      patch['boardState.flagUnlocked'] = params.hostWorld.flagUnlocked;
+    }
+  }
+  if (params.finished) {
+    patch['boardState.finished'] = true;
+    patch['boardState.winnerId'] = params.winnerId ?? null;
+    patch['boardState.winnerName'] = params.winnerName ?? null;
+    patch.status = 'finished';
+    if (params.winnerId !== undefined) {
+      patch.winnerId = params.winnerId;
+    }
+  }
+
+  try {
+    await updateDoc(doc(db, COL.gameRooms, cleanCode), patch);
+  } catch (err: any) {
+    if (err?.code === 'permission-denied') {
+      handleFirestoreError(err, OperationType.UPDATE, `gameRooms/${cleanCode}`);
+    }
+    console.warn('Firestore pushTankSlice notice:', err);
   }
 }
 
@@ -4613,6 +4816,7 @@ export async function hostRotateRoomPlayers(
       player2Name: nextActive[1]?.name || '',
       playerCount: Math.min(500, nextActive.length + nextWaiting.length),
       hostId: parsed.hostId,
+      guestId: nextActive[1]?.id || null,
       winnerId: null,
       isDraw: false,
       status: 'playing',
@@ -4711,6 +4915,7 @@ export async function kickOrLeaveFirestoreRoom(
       player2Name: updatedActive[1]?.name || '',
       playerCount: Math.min(500, updatedActive.length + updatedWaiting.length),
       hostId: nextHostId,
+      guestId: updatedActive[1]?.id || null,
       currentTurn: nextHostId,
       currentTurnUserId: nextHostId,
       status: nextStatusAfterLeave,
