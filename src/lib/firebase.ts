@@ -2215,9 +2215,13 @@ function parseRoomSnapshotData(data: Record<string, any>): MultiplayerRoom {
     mutedChatIds,
     boardState: parsedBoardField,
     gameState,
+    tankBattle:
+      (data.tankBattle || data.tankMatch) && typeof (data.tankBattle || data.tankMatch) === 'object'
+        ? (fromFirestoreSafeValue(data.tankBattle || data.tankMatch) as TankBattleSyncedState)
+        : null,
     tankMatch:
-      data.tankMatch && typeof data.tankMatch === 'object'
-        ? (fromFirestoreSafeValue(data.tankMatch) as TankBattleSyncedState)
+      (data.tankBattle || data.tankMatch) && typeof (data.tankBattle || data.tankMatch) === 'object'
+        ? (fromFirestoreSafeValue(data.tankBattle || data.tankMatch) as TankBattleSyncedState)
         : null,
     currentTurn: resolvedTurnUserId,
     currentTurnUserId: resolvedTurnUserId,
@@ -2571,12 +2575,14 @@ export async function createFirestoreGameRoom(
       gameStateJson: JSON.stringify(initState),
       ...unifiedFields,
       ...(gameId === 'tank_battle'
-        ? {
-            tankMatch: buildInitialTankMatchState(
+        ? (() => {
+            const initialTankState = buildInitialTankMatchState(
               String(initState._startId || `tank_${Date.now()}`),
-              isOpenGroup ? Date.now() : null
-            ),
-          }
+              isOpenGroup ? Date.now() : null,
+              players
+            );
+            return { tankBattle: initialTankState, tankMatch: initialTankState };
+          })()
         : {}),
       scores: { [hostPlayer.id]: 0 },
       winnerId: null,
@@ -2815,14 +2821,16 @@ export async function joinFirestoreGameRoom(
         ? buildUnifiedBoardAndMoveFields(nextGameState, 'GAME_START', player.id)
         : null;
 
+      const existingTankState = parsed.tankBattle || parsed.tankMatch;
       const initialTankMatch =
-        parsed.gameId === 'tank_battle' && !parsed.tankMatch?.countdownStartedAt
+        parsed.gameId === 'tank_battle' &&
+        (!existingTankState?.countdownStartedAt || !existingTankState?.botsInitialized)
           ? buildInitialTankMatchState(
               String(nextGameState._startId || startId),
               Date.now(),
               nextPlayers
             )
-          : parsed.tankMatch || null;
+          : existingTankState || null;
 
       tx.update(roomRef, {
         roomId: parsed.roomCode,
@@ -2850,7 +2858,7 @@ export async function joinFirestoreGameRoom(
               gameStateJson: JSON.stringify(nextGameState),
               ...unifiedStartFields,
               ...(parsed.gameId === 'tank_battle' && initialTankMatch
-                ? { tankMatch: initialTankMatch }
+                ? { tankBattle: initialTankMatch, tankMatch: initialTankMatch }
                 : {}),
               moveAction: 'GAME_START',
               currentTurn: firstTurnId,
@@ -2882,7 +2890,9 @@ export async function joinFirestoreGameRoom(
         isDraw: false,
         status: nextStatus,
         players: nextPlayers,
-        ...(parsed.gameId === 'tank_battle' ? { tankMatch: initialTankMatch } : {}),
+        ...(parsed.gameId === 'tank_battle'
+          ? { tankBattle: initialTankMatch, tankMatch: initialTankMatch }
+          : {}),
         ...(isStarting && unifiedStartFields
           ? {
               boardState: nextGameState,
@@ -3368,7 +3378,10 @@ export async function pairQueuePlayersIntoRoom(
           gameStateJson: JSON.stringify(initialPairedGameState),
           ...unifiedPaired,
           ...(gameId === 'tank_battle'
-            ? { tankMatch: buildInitialTankMatchState(startId, Date.now()) }
+            ? (() => {
+                const initialTankState = buildInitialTankMatchState(startId, Date.now(), pairedPlayers);
+                return { tankBattle: initialTankState, tankMatch: initialTankState };
+              })()
             : {}),
           messagesJson: '[]',
           moveAction: 'GAME_START',
@@ -3602,7 +3615,7 @@ export async function tryAtomicallyJoinWaitingRoom(
       status: nextStatus,
       gameStateJson: JSON.stringify(nextGameState),
       ...unifiedJoin,
-      ...(initialTankMatch ? { tankMatch: initialTankMatch } : {}),
+      ...(initialTankMatch ? { tankBattle: initialTankMatch, tankMatch: initialTankMatch } : {}),
       moveAction: 'GAME_START',
       currentTurn: joinedPlayer1Id,
       currentTurnUserId: joinedPlayer1Id,
@@ -3644,7 +3657,7 @@ export async function tryAtomicallyJoinWaitingRoom(
       players: nextPlayers,
       boardState: nextGameState,
       gameState: nextGameState,
-      ...(initialTankMatch ? { tankMatch: initialTankMatch } : {}),
+      ...(initialTankMatch ? { tankBattle: initialTankMatch, tankMatch: initialTankMatch } : {}),
       diceRoll: unifiedJoin.diceRoll,
       lastMove: unifiedJoin.lastMove,
       currentTurn: joinedPlayer1Id,
@@ -3717,7 +3730,7 @@ export async function quickMatchFirestoreRoom(
         );
 
         let targetRoomSnap: any = null;
-        let targetRoomRef: any = null;
+        let targetRoomRef: ReturnType<typeof doc> | null = null;
         if (canAttemptJoinLobbyRoom) {
           targetRoomRef = doc(db, COL.gameRooms, lobbyActiveRoomId);
           targetRoomSnap = await tx.get(targetRoomRef);
@@ -3826,7 +3839,7 @@ export async function quickMatchFirestoreRoom(
             status: nextStatus,
             gameStateJson: JSON.stringify(updatedGameState),
             ...unifiedJoin,
-            ...(initialTankMatch ? { tankMatch: initialTankMatch } : {}),
+            ...(initialTankMatch ? { tankBattle: initialTankMatch, tankMatch: initialTankMatch } : {}),
             moveAction: 'GAME_START',
             currentTurn: joinedPlayer1Id,
             currentTurnUserId: joinedPlayer1Id,
@@ -3871,7 +3884,7 @@ export async function quickMatchFirestoreRoom(
               players: nextPlayers,
               boardState: updatedGameState,
               gameState: updatedGameState,
-              ...(initialTankMatch ? { tankMatch: initialTankMatch } : {}),
+              ...(initialTankMatch ? { tankBattle: initialTankMatch, tankMatch: initialTankMatch } : {}),
               diceRoll: unifiedJoin.diceRoll,
               lastMove: unifiedJoin.lastMove,
               currentTurn: joinedPlayer1Id,
@@ -3917,6 +3930,10 @@ export async function quickMatchFirestoreRoom(
           player.id,
           null
         );
+        const initialWaitTankState =
+          gameId === 'tank_battle'
+            ? buildInitialTankMatchState(`wait_${nowMs}`, null, initialPlayers)
+            : null;
 
         tx.set(newRoomRef, {
           roomCode: candidateRoomId,
@@ -3956,8 +3973,8 @@ export async function quickMatchFirestoreRoom(
           mutedChatIdsJson: '[]',
           gameStateJson: JSON.stringify(initialWaitBoard),
           ...unifiedWaitFields,
-          ...(gameId === 'tank_battle'
-            ? { tankMatch: buildInitialTankMatchState(`wait_${nowMs}`, null) }
+          ...(initialWaitTankState
+            ? { tankBattle: initialWaitTankState, tankMatch: initialWaitTankState }
             : {}),
           messagesJson: '[]',
           moveAction: 'ROOM_CREATED',
@@ -4146,52 +4163,52 @@ export async function activateDemoOpponentInRoom(
         status: 'playing',
         gameStateJson: JSON.stringify(nextGameState),
         ...unifiedStart,
-        ...(initialTankMatch ? { tankMatch: initialTankMatch } : {}),
-        moveAction: 'GAME_START',
-        currentTurn: joinedPlayer1Id,
-        currentTurnUserId: joinedPlayer1Id,
-        lastUpdated: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      ...(initialTankMatch ? { tankBattle: initialTankMatch, tankMatch: initialTankMatch } : {}),
+      moveAction: 'GAME_START',
+      currentTurn: joinedPlayer1Id,
+      currentTurnUserId: joinedPlayer1Id,
+      lastUpdated: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
 
-      if (
-        lobbySnap.exists() &&
-        String(lobbySnap.data().activeRoomId || '') === cleanCode
-      ) {
-        tx.update(lobbyRef, {
-          status: 'matched',
-          player2Id: botPlayer.id,
-          matchedAt: Date.now(),
-        });
-      }
-
-      return {
-        ...parsed,
-        roomCode: cleanCode,
-        roomId: cleanCode,
-        gameType: gameId,
-        hostId: joinedPlayer1Id,
-        guestId: botPlayer.id,
-        host: hostInfo,
-        guest: guestInfo,
-        player1: joinedPlayer1Id,
-        player1Id: joinedPlayer1Id,
-        player1AuthUid: joinedPlayer1AuthUid,
-        player1Name: joinedPlayer1Name,
-        player2: botPlayer.id,
+    if (
+      lobbySnap.exists() &&
+      String(lobbySnap.data().activeRoomId || '') === cleanCode
+    ) {
+      tx.update(lobbyRef, {
+        status: 'matched',
         player2Id: botPlayer.id,
-        player2AuthUid: null,
-        player2Name: cleanBotName,
-        isPublicMatch: true,
-        isBotMatch: true,
-        scores: initialScores,
-        winnerId: null,
-        isDraw: false,
-        status: 'playing',
-        players: nextPlayers,
-        boardState: nextGameState,
-        gameState: nextGameState,
-        ...(initialTankMatch ? { tankMatch: initialTankMatch } : {}),
+        matchedAt: Date.now(),
+      });
+    }
+
+    return {
+      ...parsed,
+      roomCode: cleanCode,
+      roomId: cleanCode,
+      gameType: gameId,
+      hostId: joinedPlayer1Id,
+      guestId: botPlayer.id,
+      host: hostInfo,
+      guest: guestInfo,
+      player1: joinedPlayer1Id,
+      player1Id: joinedPlayer1Id,
+      player1AuthUid: joinedPlayer1AuthUid,
+      player1Name: joinedPlayer1Name,
+      player2: botPlayer.id,
+      player2Id: botPlayer.id,
+      player2AuthUid: null,
+      player2Name: cleanBotName,
+      isPublicMatch: true,
+      isBotMatch: true,
+      scores: initialScores,
+      winnerId: null,
+      isDraw: false,
+      status: 'playing',
+      players: nextPlayers,
+      boardState: nextGameState,
+      gameState: nextGameState,
+      ...(initialTankMatch ? { tankBattle: initialTankMatch, tankMatch: initialTankMatch } : {}),
         diceRoll: unifiedStart.diceRoll,
         lastMove: unifiedStart.lastMove,
         currentTurn: joinedPlayer1Id,
@@ -4359,19 +4376,52 @@ function buildInitialGameStateForGame(
   return { ...existing, _startId: startId, moveSeq: 0 };
 }
 
+export function buildDefaultTankBotsMap(nowMs = Date.now()): Record<string, any> {
+  const botSpawns = [
+    { id: 'bot_1', name: 'Vanguard Bot 1', x: 280, y: 240 },
+    { id: 'bot_2', name: 'Vanguard Bot 2', x: 560, y: 340 },
+    { id: 'bot_3', name: 'Vanguard Bot 3', x: 1040, y: 340 },
+    { id: 'bot_4', name: 'Vanguard Bot 4', x: 1320, y: 240 },
+  ];
+  const botsMap: Record<string, any> = {};
+  botSpawns.forEach((sp) => {
+    botsMap[sp.id] = {
+      id: sp.id,
+      name: sp.name,
+      isBot: true,
+      team: 'north',
+      x: sp.x,
+      y: sp.y,
+      vx: 0,
+      vy: 0,
+      angle: Math.PI / 2,
+      turretAngle: Math.PI / 2,
+      hp: 100,
+      maxHp: 100,
+      alive: true,
+      isAlive: true,
+      kills: 0,
+      updatedAt: nowMs,
+      updatedAtMs: nowMs,
+    };
+  });
+  return botsMap;
+}
+
 export function buildInitialTankMatchState(
   roundStartId: string,
   countdownStartedAt: number | null = null,
   roomPlayers?: RoomPlayer[]
-) {
+): TankBattleSyncedState {
   const nowMs = Date.now();
+  // Open South Base spawns side-by-side inside the 800x520 starting camera viewport
   const southSpawns = [
-    { x: 380, y: 1080 },
-    { x: 1220, y: 1080 },
-    { x: 600, y: 1100 },
-    { x: 1000, y: 1100 },
+    { x: 720, y: 1090 },
+    { x: 880, y: 1090 },
+    { x: 600, y: 1090 },
+    { x: 1000, y: 1090 },
   ];
-  const colors = ['#2563EB', '#0EA5E9', '#10B981', '#A855F7'];
+  const colors = ['#06B6D4', '#10B981', '#F59E0B', '#A855F7'];
   const seededPlayers: Record<string, any> = {};
   if (Array.isArray(roomPlayers)) {
     roomPlayers.forEach((rp, idx) => {
@@ -4398,10 +4448,14 @@ export function buildInitialTankMatchState(
         kills: 0,
         spawnProtectionUntil: (countdownStartedAt || nowMs) + 6000,
         lastSeen: nowMs,
+        updatedAt: nowMs,
         updatedAtMs: nowMs,
       };
     });
   }
+
+  // Always initialize bots object map immediately when room opens so Guest NEVER gets stuck on "Syncing Bots..."
+  const initialBotsMap = buildDefaultTankBotsMap(nowMs);
 
   return {
     roundStartId,
@@ -4409,20 +4463,25 @@ export function buildInitialTankMatchState(
     matchStartedAt: countdownStartedAt ? countdownStartedAt + 3000 : null,
     players: seededPlayers,
     tanks: seededPlayers,
-    bots: [],
-    botsInitialized: false,
+    bots: initialBotsMap,
+    botsInitialized: true,
     bullets: {},
     shots: {},
     botShots: [],
     bricks: {},
     broken: {},
-    powerUps: [],
+    destroyedBricks: {},
+    powerUps: [
+      { id: `pu_${nowMs}_1`, type: 'shield' as const, x: 480, y: 740 },
+      { id: `pu_${nowMs}_2`, type: 'rapid' as const, x: 1120, y: 740 },
+    ],
     claimedPowerUps: {},
     botHits: {},
     flagUnlocked: false,
     winnerId: null,
     winnerName: null,
     finished: false,
+    updatedAt: nowMs,
     updatedAtMs: nowMs,
   };
 }
@@ -4446,6 +4505,10 @@ export async function startFirestoreGameRoom(
     const resolvedHost = parsedExisting?.hostId || parsedExisting?.player1Id || firstTurnId || '';
     const resolvedGuest = parsedExisting?.guestId || parsedExisting?.player2Id || null;
     const turnId = String(firstTurnId || resolvedHost || '').slice(0, 64);
+    const initialTankState =
+      gameId === 'tank_battle'
+        ? buildInitialTankMatchState(startId, Date.now(), parsedExisting?.players)
+        : null;
     await updateDoc(roomRef, {
       status: 'playing',
       gameType: gameId || 'tictactoe',
@@ -4453,9 +4516,7 @@ export async function startFirestoreGameRoom(
       guestId: resolvedGuest,
       gameStateJson: JSON.stringify(hydratedState),
       ...unified,
-      ...(gameId === 'tank_battle'
-        ? { tankMatch: buildInitialTankMatchState(startId, Date.now(), parsedExisting?.players) }
-        : {}),
+      ...(initialTankState ? { tankBattle: initialTankState, tankMatch: initialTankState } : {}),
       winnerId: null,
       isDraw: false,
       currentTurn: turnId,
@@ -4642,6 +4703,7 @@ export async function pushFirestoreTankSlice(
     myTank?: Record<string, any>;
     myShots?: Array<Record<string, any>>;
     newBullets?: Array<Record<string, any>>;
+    expiredBulletIds?: string[];
     newlyBrokenTiles?: string[];
     claimedPowerUpId?: string;
     botHits?: Record<string, number>;
@@ -4670,29 +4732,48 @@ export async function pushFirestoreTankSlice(
     'boardState.moveId': moveId,
     'boardState.byPlayerId': params.actorId,
     'boardState.timestamp': nowMs,
+    'tankBattle.moveId': moveId,
+    'tankBattle.byPlayerId': params.actorId,
+    'tankBattle.updatedAt': nowMs,
+    'tankBattle.updatedAtMs': nowMs,
     'tankMatch.moveId': moveId,
     'tankMatch.byPlayerId': params.actorId,
+    'tankMatch.updatedAt': nowMs,
     'tankMatch.updatedAtMs': nowMs,
     lastUpdated: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
 
   if (params.myTank) {
-    const safeTank = toFirestoreSafeValue(params.myTank, false);
+    const safeTank = toFirestoreSafeValue({ ...params.myTank, updatedAt: nowMs }, false);
     patch[`boardState.tanks.${safeActorKey}`] = safeTank;
+    patch[`tankBattle.players.${safeActorKey}`] = safeTank;
+    patch[`tankBattle.tanks.${safeActorKey}`] = safeTank;
     patch[`tankMatch.players.${safeActorKey}`] = safeTank;
     patch[`tankMatch.tanks.${safeActorKey}`] = safeTank;
   }
   if (params.myShots !== undefined) {
     const safeShots = toFirestoreSafeValue(params.myShots, false);
     patch[`boardState.shots.${safeActorKey}`] = safeShots;
+    patch[`tankBattle.shots.${safeActorKey}`] = safeShots;
     patch[`tankMatch.shots.${safeActorKey}`] = safeShots;
   }
   if (params.newBullets && params.newBullets.length > 0) {
-    for (const bullet of params.newBullets.slice(-6)) {
+    for (const bullet of params.newBullets.slice(-8)) {
       const cleanBid = String(bullet?.id || '').replace(/[^A-Za-z0-9_-]/g, '');
       if (cleanBid) {
-        patch[`tankMatch.bullets.${cleanBid}`] = toFirestoreSafeValue(bullet, false);
+        const safeBullet = toFirestoreSafeValue(bullet, false);
+        patch[`tankBattle.bullets.${cleanBid}`] = safeBullet;
+        patch[`tankMatch.bullets.${cleanBid}`] = safeBullet;
+      }
+    }
+  }
+  if (params.expiredBulletIds && params.expiredBulletIds.length > 0) {
+    for (const expId of params.expiredBulletIds.slice(0, 12)) {
+      const cleanExp = String(expId || '').replace(/[^A-Za-z0-9_-]/g, '');
+      if (cleanExp) {
+        patch[`tankBattle.bullets.${cleanExp}`] = deleteField();
+        patch[`tankMatch.bullets.${cleanExp}`] = deleteField();
       }
     }
   }
@@ -4701,6 +4782,10 @@ export async function pushFirestoreTankSlice(
       const cleanTile = String(tileKey).replace(/[^A-Za-z0-9_-]/g, '');
       if (cleanTile) {
         patch[`boardState.broken.${cleanTile}`] = true;
+        patch[`tankBattle.destroyedBricks.${cleanTile}`] = true;
+        patch[`tankBattle.bricks.${cleanTile}`] = true;
+        patch[`tankBattle.broken.${cleanTile}`] = true;
+        patch[`tankMatch.destroyedBricks.${cleanTile}`] = true;
         patch[`tankMatch.bricks.${cleanTile}`] = true;
         patch[`tankMatch.broken.${cleanTile}`] = true;
       }
@@ -4710,6 +4795,7 @@ export async function pushFirestoreTankSlice(
     const cleanPu = String(params.claimedPowerUpId).replace(/[^A-Za-z0-9_-]/g, '');
     if (cleanPu) {
       patch[`boardState.claimedPowerUps.${cleanPu}`] = safeActorKey;
+      patch[`tankBattle.claimedPowerUps.${cleanPu}`] = safeActorKey;
       patch[`tankMatch.claimedPowerUps.${cleanPu}`] = safeActorKey;
     }
   }
@@ -4718,42 +4804,76 @@ export async function pushFirestoreTankSlice(
       const cleanHit = String(hitId).replace(/[^A-Za-z0-9_-]/g, '');
       if (cleanHit && Number.isFinite(dmg)) {
         patch[`boardState.botHits.${cleanHit}`] = dmg;
+        patch[`tankBattle.botHits.${cleanHit}`] = dmg;
         patch[`tankMatch.botHits.${cleanHit}`] = dmg;
       }
     }
   }
   if (params.hostWorld) {
     if (params.hostWorld.bots !== undefined) {
-      const safeBots = toFirestoreSafeValue(params.hostWorld.bots, false);
-      patch['boardState.bots'] = safeBots;
-      patch['tankMatch.bots'] = safeBots;
+      // Store bots strictly as an object map { bot_1: {...}, bot_2: {...}, ... }
+      const rawBots = params.hostWorld.bots;
+      const botsObjectMap: Record<string, any> = {};
+      if (Array.isArray(rawBots)) {
+        rawBots.forEach((b, idx) => {
+          if (!b || typeof b !== 'object') return;
+          const cleanBid = String(b.id || `bot_${idx + 1}`).replace(/[^A-Za-z0-9_-]/g, '');
+          if (cleanBid) {
+            botsObjectMap[cleanBid] = toFirestoreSafeValue({ ...b, id: cleanBid, updatedAt: nowMs }, false);
+          }
+        });
+      } else if (rawBots && typeof rawBots === 'object') {
+        Object.entries(rawBots).forEach(([bk, bv]) => {
+          if (!bv || typeof bv !== 'object') return;
+          const cleanBid = String((bv as any).id || bk).replace(/[^A-Za-z0-9_-]/g, '');
+          if (cleanBid) {
+            botsObjectMap[cleanBid] = toFirestoreSafeValue(
+              { ...(bv as Record<string, any>), id: cleanBid, updatedAt: nowMs },
+              false
+            );
+          }
+        });
+      }
+      patch['boardState.bots'] = botsObjectMap;
+      patch['tankBattle.bots'] = botsObjectMap;
+      patch['tankBattle.botsInitialized'] = true;
+      patch['tankMatch.bots'] = botsObjectMap;
       patch['tankMatch.botsInitialized'] = true;
       patch['boardState.botsInitialized'] = true;
     }
     if (params.hostWorld.botShots !== undefined) {
       const safeBotShots = toFirestoreSafeValue(params.hostWorld.botShots, false);
       patch['boardState.botShots'] = safeBotShots;
+      patch['tankBattle.botShots'] = safeBotShots;
       patch['tankMatch.botShots'] = safeBotShots;
     }
     if (params.hostWorld.powerUps !== undefined) {
       const safePus = toFirestoreSafeValue(params.hostWorld.powerUps, false);
       patch['boardState.powerUps'] = safePus;
+      patch['tankBattle.powerUps'] = safePus;
       patch['tankMatch.powerUps'] = safePus;
     }
     if (typeof params.hostWorld.flagUnlocked === 'boolean') {
       patch['boardState.flagUnlocked'] = params.hostWorld.flagUnlocked;
+      patch['tankBattle.flagUnlocked'] = params.hostWorld.flagUnlocked;
       patch['tankMatch.flagUnlocked'] = params.hostWorld.flagUnlocked;
     }
     if (typeof params.hostWorld.countdownStartedAt === 'number') {
-      patch['tankMatch.countdownStartedAt'] = params.hostWorld.countdownStartedAt;
-      patch['tankMatch.matchStartedAt'] =
+      const startedAt =
         params.hostWorld.matchStartedAt ?? params.hostWorld.countdownStartedAt + 3000;
+      patch['tankBattle.countdownStartedAt'] = params.hostWorld.countdownStartedAt;
+      patch['tankBattle.matchStartedAt'] = startedAt;
+      patch['tankMatch.countdownStartedAt'] = params.hostWorld.countdownStartedAt;
+      patch['tankMatch.matchStartedAt'] = startedAt;
     }
   }
   if (params.finished) {
     patch['boardState.finished'] = true;
     patch['boardState.winnerId'] = params.winnerId ?? null;
     patch['boardState.winnerName'] = params.winnerName ?? null;
+    patch['tankBattle.finished'] = true;
+    patch['tankBattle.winnerId'] = params.winnerId ?? null;
+    patch['tankBattle.winnerName'] = params.winnerName ?? null;
     patch['tankMatch.finished'] = true;
     patch['tankMatch.winnerId'] = params.winnerId ?? null;
     patch['tankMatch.winnerName'] = params.winnerName ?? null;
@@ -4771,6 +4891,36 @@ export async function pushFirestoreTankSlice(
     }
     console.warn('Firestore pushTankSlice notice:', err);
   }
+}
+
+export function subscribeToTankBattleRoom(
+  roomCode: string,
+  onUpdate: (payload: {
+    tankBattle: TankBattleSyncedState | null;
+    hostId?: string;
+    guestId?: string | null;
+    players?: RoomPlayer[];
+  }) => void
+): Unsubscribe {
+  const cleanCode = normalizeRoomId(roomCode);
+  if (!cleanCode) return () => {};
+  const roomRef = doc(db, COL.gameRooms, cleanCode);
+  return onSnapshot(
+    roomRef,
+    (snap) => {
+      if (!snap.exists()) return;
+      const parsed = parseRoomSnapshotData(snap.data());
+      onUpdate({
+        tankBattle: parsed.tankBattle || parsed.tankMatch || null,
+        hostId: parsed.hostId,
+        guestId: parsed.guestId,
+        players: parsed.players,
+      });
+    },
+    (err) => {
+      console.warn('TankBattle direct snapshot notice:', err);
+    }
+  );
 }
 
 export async function rematchFirestoreGameRoom(
@@ -4792,14 +4942,15 @@ export async function rematchFirestoreGameRoom(
   const roundStartId = String(resetState._startId || resetState.roundStartId || `tank_${Date.now()}`);
   const countdownStartedAt =
     typeof resetState.countdownStartedAt === 'number' ? resetState.countdownStartedAt : Date.now();
+  const initialTankState = isTankBattleRematch
+    ? buildInitialTankMatchState(roundStartId, countdownStartedAt, roomPlayers)
+    : null;
   try {
     await updateDoc(doc(db, COL.gameRooms, cleanCode), {
       status: 'playing',
       gameStateJson: JSON.stringify(stampedReset),
       ...unified,
-      ...(isTankBattleRematch
-        ? { tankMatch: buildInitialTankMatchState(roundStartId, countdownStartedAt, roomPlayers) }
-        : {}),
+      ...(initialTankState ? { tankBattle: initialTankState, tankMatch: initialTankState } : {}),
       winnerId: null,
       isDraw: false,
       moveAction: 'REMATCH',

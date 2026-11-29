@@ -1111,6 +1111,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
               bullets: incoming.bullets || {},
               bricks: incoming.bricks || {},
               broken: incoming.broken || {},
+              destroyedBricks: incoming.destroyedBricks || {},
               claimedPowerUps: incoming.claimedPowerUps || {},
               botHits: incoming.botHits || {},
             };
@@ -1146,6 +1147,10 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
             broken: {
               ...(prev?.broken || {}),
               ...(incoming.broken || {}),
+            },
+            destroyedBricks: {
+              ...(prev?.destroyedBricks || {}),
+              ...(incoming.destroyedBricks || {}),
             },
             claimedPowerUps: {
               ...(prev?.claimedPowerUps || {}),
@@ -1261,9 +1266,10 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
           }
 
           // Ensure all players start on a clean board on GAME_START or waiting->active/in_game transition
+          const roomTankPayload = room.tankBattle || room.tankMatch;
           const incomingStartId =
-            typeof room.tankMatch?.roundStartId === 'string' && room.tankMatch.roundStartId
-              ? room.tankMatch.roundStartId
+            typeof roomTankPayload?.roundStartId === 'string' && roomTankPayload.roundStartId
+              ? roomTankPayload.roundStartId
               : typeof room.gameState?._startId === 'string'
               ? room.gameState._startId
               : null;
@@ -1274,7 +1280,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
             ((wasStatus === 'waiting' || !wasStartedBefore) &&
               isRoomActive &&
               (!room.gameState || !room.gameState.moveId) &&
-              !room.tankMatch?.botsInitialized);
+              !roomTankPayload?.botsInitialized);
 
           if (!wasStartedBefore && isRoomActive && room.isPublicMatch && !room.isOpenGroup) {
             if (lastMatchToastRoomRef.current !== room.roomCode) {
@@ -1328,7 +1334,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
 
           const syncedBoardState =
             room.gameId === 'tank_battle'
-              ? room.tankMatch || room.boardState || room.gameState
+              ? roomTankPayload || room.boardState || room.gameState
               : room.boardState || room.gameState;
           const inferredAction =
             room.gameId === 'ludo'
@@ -1642,14 +1648,15 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
       settled = true;
       clearAiTimers();
       awardedMatchRef.current.tictactoe = false;
+      const roomTankSnap = room.tankBattle || room.tankMatch;
       const syncedBoard =
         room.gameId === 'tank_battle'
-          ? room.tankMatch || room.boardState || room.gameState
+          ? roomTankSnap || room.boardState || room.gameState
           : room.boardState || room.gameState;
       const hasExistingMoves = Boolean(
         (room.gameId === 'tank_battle' &&
-          (room.tankMatch?.botsInitialized ||
-            (room.tankMatch?.players && Object.keys(room.tankMatch.players).length > 0))) ||
+          (roomTankSnap?.botsInitialized ||
+            (roomTankSnap?.players && Object.keys(roomTankSnap.players).length > 0))) ||
           (syncedBoard &&
             (syncedBoard.moveId ||
               (Array.isArray(syncedBoard.board) && syncedBoard.board.some((c: any) => c !== null))))

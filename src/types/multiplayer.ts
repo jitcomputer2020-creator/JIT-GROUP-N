@@ -122,6 +122,7 @@ export interface TankSyncedEntity {
   rapidUntil?: number;
   speedUntil?: number;
   lastSeen?: number;
+  updatedAt?: number;
   updatedAtMs: number;
 }
 
@@ -155,6 +156,7 @@ export interface TankBattleSyncedState {
   botShots?: TankSyncedShot[];
   bricks?: Record<string, boolean>;
   broken?: Record<string, boolean>;
+  destroyedBricks?: Record<string, boolean>;
   powerUps?: TankSyncedPowerUp[];
   claimedPowerUps?: Record<string, string>;
   botHits?: Record<string, number>;
@@ -169,6 +171,8 @@ export interface TankBattleSyncedState {
   moveId?: string;
   moveSeq?: number;
   byPlayerId?: string;
+  updatedAt?: number;
+  updatedAtMs?: number;
   timestamp?: number;
 }
 
@@ -279,6 +283,7 @@ export interface MultiplayerRoom {
   mutedChatIds?: string[];
   boardState?: any;
   gameState: any;
+  tankBattle?: TankBattleSyncedState | null;
   tankMatch?: TankBattleSyncedState | null;
   currentTurn: string;
   currentTurnUserId?: string;
