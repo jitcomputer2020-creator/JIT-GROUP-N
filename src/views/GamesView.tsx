@@ -317,10 +317,20 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
   const [mutedPlayerIds, setMutedPlayerIds] = useState<string[]>([]);
   const [activeCallType, setActiveCallType] = useState<'voice' | 'video' | null>(null);
 
+  const resolvedRoomRole: 'P1' | 'P2' | undefined = useMemo(() => {
+    if (!currentRoom) return undefined;
+    const p1Id = currentRoom.player1Id || currentRoom.hostId || currentRoom.players[0]?.id || '';
+    if (p1Id && isSameUserId(activePlayer.id, p1Id)) return 'P1';
+    const p2Id = currentRoom.player2Id || currentRoom.guestId || currentRoom.players[1]?.id || '';
+    if (p2Id && isSameUserId(activePlayer.id, p2Id)) return 'P2';
+    return isSameUserId(currentRoom.hostId, activePlayer.id) ? 'P1' : 'P2';
+  }, [currentRoom, activePlayer.id]);
+
   // Real-time WebRTC Live Voice Chat HUD (available to both active players & waiting seat spectators!)
   const voiceChat = useRoomVoiceChat({
     roomCode: currentRoom?.roomCode,
     localPlayer: activePlayer,
+    localRole: resolvedRoomRole,
     enabled: subView === 'play',
     isHostMutedMic: isHostMutedMyVoice,
     hostMutedVoiceIds: currentRoom?.mutedVoiceIds || [],
@@ -1665,7 +1675,6 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
 
     let cancelled = false;
     let settled = false;
-    let joining = false;
     const myCode = currentRoomRef.current.roomCode;
 
     const enterMatchedRoom = (room: MultiplayerRoom, isNewSubscription = true) => {
@@ -1734,7 +1743,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
     };
 
     const checkOwnRoom = async () => {
-      if (cancelled || settled || joining) return;
+      if (cancelled || settled) return;
       try {
         // Direct server read guarantees instant transition even if onSnapshot stream lags
         const freshOwnRoom = await fetchFirestoreGameRoomByCode(myCode);
@@ -1754,34 +1763,6 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
       void checkOwnRoom();
     }, 1500);
 
-    // Auto-fill Tank Battle 2D within 5 seconds (other games within 15 seconds)
-    const botWaitMs = selectedGame === 'tank_battle' ? 5000 : 15000;
-    const demoFallbackTimer = window.setTimeout(() => {
-      if (cancelled || settled || joining) return;
-      joining = true;
-      void (async () => {
-        try {
-          const localPlayer = activePlayerRef.current;
-          const pool = INITIAL_FRIENDS.filter((f) => f.id !== localPlayer.id);
-          const demo = pool[Math.floor(Math.random() * pool.length)] || INITIAL_FRIENDS[0];
-          const botPlayer = {
-            id: `bot_demo_${demo.id}`,
-            name: demo.fullName,
-            avatar: demo.avatarUrl || APP_CONFIG.logoUrl,
-          };
-          await releasePublicQueueSlotIfOwner(selectedGame, localPlayer.id, myCode).catch(() => {});
-          const botRoom = await activateDemoOpponentInRoom(myCode, selectedGame, botPlayer);
-          if (!cancelled && !settled && botRoom) {
-            enterMatchedRoom(botRoom, false);
-          } else {
-            joining = false;
-          }
-        } catch {
-          joining = false;
-        }
-      })();
-    }, botWaitMs);
-
     const handleBeforeUnload = () => {
       void releasePublicQueueSlotIfOwner(selectedGame, activePlayerRef.current.id, myCode);
       void kickOrLeaveFirestoreRoom(myCode, activePlayerRef.current.id);
@@ -1793,7 +1774,6 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
       window.removeEventListener('beforeunload', handleBeforeUnload);
       window.clearTimeout(initialPollTimer);
       window.clearInterval(pollTimer);
-      window.clearTimeout(demoFallbackTimer);
     };
   }, [
     isMatchmakingOpen,
@@ -5577,6 +5557,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
                 gameMode={gameMode}
                 aiDifficulty={aiDifficulty}
                 currentRoom={currentRoom}
+                myRole={resolvedRoomRole || 'P1'}
                 activePlayerId={activePlayer.id}
                 activePlayerPhone={currentUser?.contactNumber}
                 activePlayerName={activePlayer.name}

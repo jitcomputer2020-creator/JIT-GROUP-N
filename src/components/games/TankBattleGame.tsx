@@ -19,14 +19,13 @@ import {
 } from '../../types/multiplayer';
 import {
   buildDefaultTankBotsMap,
-  buildTankSessionPlayerKey,
-  getOrCreateTankTabSessionId,
   isSameUserId,
 } from '../../lib/firebase';
 import {
   TankBotLiveEntry,
   TankLiveSyncStats,
   TankPlayerLiveEntry,
+  TankRole,
   useTankMultiplayerEngine,
 } from '../../hooks/useTankMultiplayerEngine';
 import { soundFx } from '../../utils/soundFx';
@@ -63,7 +62,7 @@ const LANE_BOUNDS: ReadonlyArray<readonly [number, number]> = [
   [1210, 1520],
 ];
 
-const ACTIVE_PLAYER_WINDOW_MS = 10000;
+const ACTIVE_PLAYER_WINDOW_MS = 15000;
 const BULLET_RADIUS = 5;
 const BASE_COOLDOWN_MS = 420;
 const RAPID_COOLDOWN_MS = 190;
@@ -91,6 +90,7 @@ interface TankBattleGameProps {
   gameMode: GameMode;
   aiDifficulty: AIDifficulty;
   currentRoom: MultiplayerRoom | null;
+  myRole?: TankRole;
   activePlayerId: string;
   activePlayerPhone?: string;
   activePlayerName: string;
@@ -198,8 +198,9 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
   gameMode,
   aiDifficulty,
   currentRoom,
+  myRole,
   activePlayerId,
-  activePlayerPhone,
+  activePlayerPhone: _activePlayerPhone,
   activePlayerName,
   isWaitingSpectator = false,
   syncedState,
@@ -213,23 +214,20 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const minimapRef = useRef<HTMLCanvasElement | null>(null);
   const joyWrapRef = useRef<HTMLDivElement | null>(null);
-  const viewportRef = useRef<{ w: number; h: number }>({ w: 800, h: 460 });
+  const viewportRef = useRef<{ w: number; h: number }>({ w: 800, h: 430 });
 
   const isMultiplayer = Boolean(currentRoom && gameMode !== 'ai');
   const isBotFilledRandom = Boolean(currentRoom?.isBotMatch);
-  const isBotSimOwner =
-    !isMultiplayer ||
-    !currentRoom ||
-    isSameUserId(currentRoom.hostId || currentRoom.players[0]?.id, activePlayerId);
 
-  const tabSessionId = useMemo(() => getOrCreateTankTabSessionId(), []);
-  const myPlayerKey = useMemo(
-    () =>
-      buildTankSessionPlayerKey(
-        `${activePlayerId || activePlayerPhone || 'player'}_${tabSessionId}`
-      ),
-    [activePlayerId, activePlayerPhone, tabSessionId]
-  );
+  const resolvedRole: TankRole = useMemo(() => {
+    if (myRole === 'P1' || myRole === 'P2') return myRole;
+    if (!currentRoom) return 'P1';
+    const p1Id = currentRoom.player1Id || currentRoom.hostId || currentRoom.players[0]?.id || '';
+    return p1Id && isSameUserId(activePlayerId, p1Id) ? 'P1' : 'P2';
+  }, [myRole, currentRoom, activePlayerId]);
+
+  const isBotSimOwner = !isMultiplayer || resolvedRole === 'P1';
+  const myPlayerKey = resolvedRole;
 
   // HUD State (~10Hz)
   const [hudState, setHudState] = useState({
@@ -297,6 +295,7 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
     roomId: currentRoom?.roomCode,
     isMultiplayer,
     isSpectator: isWaitingSpectator,
+    myRole: resolvedRole,
     myPlayerKey,
     myDisplayName: activePlayerName || 'Commander',
     expectedPlayersCount: isMultiplayer ? Math.max(2, currentRoom?.players.length || 2) : 1,
@@ -478,22 +477,13 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
     matchActiveAtRef.current = syncedCountdownBase + 3000;
     lastPowerUpSpawnAtRef.current = syncedCountdownBase + 3000;
 
-    // Guaranteed side-by-side open South Base spawns so P1 & P2 start clearly visible
+    // Guaranteed side-by-side open South Base spawns: P1 on left (720), P2 on right (880)
     let spawnX = 800;
     let spawnY = 1090;
-    let seatIdx = 0;
-    if (mp && room) {
-      const foundIdx = room.players.findIndex((p) => isSameUserId(p.id, pid));
-      seatIdx = foundIdx >= 0 ? foundIdx : isSameUserId(room.hostId, pid) ? 0 : 1;
-      const southSpawns = [
-        { x: 720, y: 1090 },
-        { x: 880, y: 1090 },
-        { x: 600, y: 1090 },
-        { x: 1000, y: 1090 },
-      ];
-      const sp = southSpawns[seatIdx % southSpawns.length];
-      spawnX = sp.x;
-      spawnY = sp.y;
+    const seatIdx = pKey === 'P2' ? 1 : 0;
+    if (mp) {
+      spawnX = seatIdx === 0 ? 720 : 880;
+      spawnY = 1090;
     }
     if (tankCollidesMap(spawnX, spawnY)) {
       spawnX = 800;
@@ -881,6 +871,11 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
       myTank.renderY = myTank.y;
       myTank.renderAngle = myTank.turretAngle ?? myTank.angle;
       myTank.updatedAt = now;
+
+      // 60fps WebRTC DataChannel MOVE stream
+      if (mp && !spectator) {
+        engine.broadcastDataChannelMoveFrame();
+      }
 
       if (!isCountingDown && fireHeldRef.current) {
         fireLocalShot();
@@ -1712,28 +1707,18 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
         );
       });
 
-      // Symmetrically render EVERY active player in playersByKey.current (P1 & P2 identically!)
+      // Unconditionally render BOTH P1 (Cyan) and P2 (Emerald/Gold) whenever active within 15s
       const activePlayersList: TankPlayerLiveEntry[] = Object.values(playersByKey.current).filter(
         (p) => (p.playerKey === pKey || p.updatedAt > now - ACTIVE_PLAYER_WINDOW_MS) && p.isAlive
       );
-      let remoteIdx = 0;
       activePlayersList.forEach((p) => {
         const isSelf = p.playerKey === pKey;
+        const isP1 = p.role === 'P1' || p.playerKey === 'P1';
         const drawX = isSelf ? p.x : p.renderX;
         const drawY = isSelf ? p.y : p.renderY;
         const drawAngle = isSelf ? p.turretAngle ?? p.angle : p.renderAngle;
-        let primaryColor = '#06B6D4';
-        let accentColor = '#A5F3FC';
-        if (!isSelf) {
-          primaryColor =
-            p.color && p.color !== '#06B6D4'
-              ? p.color
-              : remoteIdx % 2 === 0
-              ? '#10B981'
-              : '#F59E0B';
-          accentColor = primaryColor === '#F59E0B' ? '#FDE68A' : '#6EE7B7';
-          remoteIdx += 1;
-        }
+        const primaryColor = isP1 ? '#06B6D4' : '#10B981';
+        const accentColor = isP1 ? '#A5F3FC' : '#FDE68A';
         drawTankSprite(
           ctx,
           {
@@ -1833,28 +1818,18 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
             mmCtx.fill();
           });
 
-          // Both P1 & P2 Player Dots (Cyan for self, Emerald/Gold for friend)
-          let mmRemoteIdx = 0;
+          // Both P1 (Cyan) & P2 (Emerald/Gold) Player Dots on Minimap
           activePlayersList.forEach((p) => {
             const isSelf = p.playerKey === pKey;
+            const isP1 = p.role === 'P1' || p.playerKey === 'P1';
             const dotX = isSelf ? p.x : p.renderX;
             const dotY = isSelf ? p.y : p.renderY;
-            let dotColor = '#06B6D4';
-            if (!isSelf) {
-              dotColor =
-                p.color && p.color !== '#06B6D4'
-                  ? p.color
-                  : mmRemoteIdx % 2 === 0
-                  ? '#10B981'
-                  : '#F59E0B';
-              mmRemoteIdx += 1;
-            }
-            mmCtx.fillStyle = dotColor;
+            mmCtx.fillStyle = isP1 ? '#06B6D4' : '#10B981';
             mmCtx.beginPath();
-            mmCtx.arc(dotX * sx, dotY * sy, isSelf ? 4.2 : 3.8, 0, Math.PI * 2);
+            mmCtx.arc(dotX * sx, dotY * sy, isSelf ? 4.3 : 3.9, 0, Math.PI * 2);
             mmCtx.fill();
-            mmCtx.strokeStyle = '#FFFFFF';
-            mmCtx.lineWidth = 1;
+            mmCtx.strokeStyle = isP1 ? '#FFFFFF' : '#FDE68A';
+            mmCtx.lineWidth = 1.2;
             mmCtx.stroke();
           });
         }
@@ -2037,7 +2012,7 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
       </div>
 
       {/* Main 1600x1200 Camera-Following Canvas Viewport */}
-      <div className="relative w-full h-[440px] md:h-[480px] rounded-3xl overflow-hidden border-2 border-slate-800 bg-slate-950 shadow-2xl touch-none select-none">
+      <div className="relative w-full h-[430px] max-h-[62vh] rounded-3xl overflow-hidden border-2 border-slate-800 bg-slate-950 shadow-2xl touch-none select-none">
         <canvas
           ref={canvasRef}
           onClick={() => fireLocalShot()}

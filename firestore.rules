@@ -151,6 +151,14 @@ service cloud.firestore {
       }
     }
 
+    // 10d. Canonical Shared Active Tank Battle Rooms (/active_tank_battles)
+    match /active_tank_battles/{roomDocId} {
+      allow get: if isValidDocId(roomDocId);
+      allow list: if isBoundedQuery();
+      allow create, update: if isValidDocWrite(roomDocId);
+      allow delete: if isValidExistingDoc(roomDocId);
+    }
+
     // 11. Real-Time Random Matchmaking Queue (/jitgroup_matchmaking_queue)
     match /jitgroup_matchmaking_queue/{ticketId} {
       allow get: if isValidDocId(ticketId);

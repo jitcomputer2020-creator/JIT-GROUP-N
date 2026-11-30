@@ -45,6 +45,7 @@ interface RemoteAudioPipeline {
 export interface UseRoomVoiceChatOptions {
   roomCode?: string;
   localPlayer: { id: string; name: string; avatar: string };
+  localRole?: 'P1' | 'P2';
   enabled?: boolean;
   isHostMutedMic?: boolean;
   hostMutedVoiceIds?: string[];
@@ -74,6 +75,7 @@ export interface RoomVoiceChatState {
 export function useRoomVoiceChat({
   roomCode,
   localPlayer,
+  localRole,
   enabled = true,
   isHostMutedMic = false,
   hostMutedVoiceIds = [],
@@ -90,6 +92,8 @@ export function useRoomVoiceChat({
   const [connectedAudioCount, setConnectedAudioCount] = useState(0);
 
   const localPeerId = sanitizePeerId(localPlayer.id);
+  const localRoleRef = useRef<'P1' | 'P2' | undefined>(localRole);
+  localRoleRef.current = localRole;
   const isMicRef = useRef(isMicEnabled);
   const isSpeakerRef = useRef(isSpeakerEnabled);
   const isPushToTalkRef = useRef(isPushToTalk);
@@ -529,7 +533,7 @@ export function useRoomVoiceChat({
     [ensureAudioContext, syncRemoteAudioMuteStates, teardownRemotePipeline]
   );
 
-  const attachDataChannel = useCallback((peerId: string, channel: RTCDataChannel) => {
+  const setupTankDataChannel = useCallback((peerId: string, channel: RTCDataChannel) => {
     const prev = dataChannelsRef.current.get(peerId);
     if (prev && prev !== channel) {
       try {
@@ -646,10 +650,15 @@ export function useRoomVoiceChat({
       }
 
       pc.ondatachannel = (event) => {
-        if (!event.channel || (event.channel.label && event.channel.label !== 'tank-live-sync')) {
+        if (
+          !event.channel ||
+          (event.channel.label &&
+            event.channel.label !== 'tank-sync' &&
+            event.channel.label !== 'tank-live-sync')
+        ) {
           return;
         }
-        attachDataChannel(normalizedTargetId, event.channel);
+        setupTankDataChannel(normalizedTargetId, event.channel);
       };
 
       pc.onicecandidate = (event) => {
@@ -679,7 +688,7 @@ export function useRoomVoiceChat({
       peerConnectionsRef.current.set(normalizedTargetId, pc);
       return pc;
     },
-    [attachDataChannel, attachRemoteAudioPipeline, closePeerConnection, localPeerId]
+    [attachRemoteAudioPipeline, closePeerConnection, localPeerId, setupTankDataChannel]
   );
 
   const sendOfferToPeer = useCallback(
@@ -688,13 +697,14 @@ export function useRoomVoiceChat({
       const pc = getOrCreatePeerConnection(targetPeerId, currentRoomCode);
       if (!pc || pc.signalingState !== 'stable') return;
       try {
-        if (!dataChannelsRef.current.has(normalizedTargetId)) {
+        const existingDc = dataChannelsRef.current.get(normalizedTargetId);
+        if (!existingDc || existingDc.readyState === 'closed' || existingDc.readyState === 'closing') {
           try {
-            const dc = pc.createDataChannel('tank-live-sync', {
+            const dc = pc.createDataChannel('tank-sync', {
               ordered: false,
               maxRetransmits: 0,
             });
-            attachDataChannel(normalizedTargetId, dc);
+            setupTankDataChannel(normalizedTargetId, dc);
           } catch {
             // ignore if browser fails creating data channel
           }
@@ -713,7 +723,7 @@ export function useRoomVoiceChat({
         // Non-fatal negotiation retry handled on next signal
       }
     },
-    [attachDataChannel, getOrCreatePeerConnection, localPeerId]
+    [getOrCreatePeerConnection, localPeerId, setupTankDataChannel]
   );
 
   // Sync Firestore voice_peers & voice_signals for any active room (4-digit private, Quick Match, or Open Group)
@@ -753,10 +763,16 @@ export function useRoomVoiceChat({
         }
       });
 
-      // Deterministic offer initiator (lexicographically smaller peerId initiates)
+      // Role-aware offer initiator: P1 creates 'tank-sync' DataChannel before offer; P2 attaches ondatachannel
       remoteIds.forEach((remoteId) => {
-        if (!peerConnectionsRef.current.has(remoteId) && localPeerId < remoteId) {
-          sendOfferToPeer(remoteId, cleanRoomCode);
+        const shouldInitiate =
+          localRoleRef.current === 'P1'
+            ? true
+            : localRoleRef.current === 'P2'
+            ? false
+            : localPeerId < remoteId;
+        if (!peerConnectionsRef.current.has(remoteId) && shouldInitiate) {
+          void sendOfferToPeer(remoteId, cleanRoomCode);
         }
       });
     });
@@ -847,6 +863,21 @@ export function useRoomVoiceChat({
     sendOfferToPeer,
     stopLocalMicStream,
   ]);
+
+  // If P1 role activates on an existing RTCPeerConnection without an open 'tank-sync' DataChannel, open & negotiate it
+  useEffect(() => {
+    const cleanRoomCode = activeRoomRef.current;
+    if (!cleanRoomCode || localRole !== 'P1') return;
+    peerConnectionsRef.current.forEach((pc, remoteId) => {
+      const dc = dataChannelsRef.current.get(remoteId);
+      if (
+        pc.signalingState === 'stable' &&
+        (!dc || dc.readyState === 'closed' || dc.readyState === 'closing')
+      ) {
+        void sendOfferToPeer(remoteId, cleanRoomCode);
+      }
+    });
+  }, [localRole, roomCode, voicePeers.length, sendOfferToPeer]);
 
   // Enforce immediate mic shutdown when Host mutes this participant
   useEffect(() => {
