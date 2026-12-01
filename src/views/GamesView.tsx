@@ -323,8 +323,14 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
     if (p1Id && isSameUserId(activePlayer.id, p1Id)) return 'P1';
     const p2Id = currentRoom.player2Id || currentRoom.guestId || currentRoom.players[1]?.id || '';
     if (p2Id && isSameUserId(activePlayer.id, p2Id)) return 'P2';
+    const normName = (v?: string) => (v || '').trim().toLowerCase();
+    const myName = normName(activePlayer.name);
+    const p1Name = normName(currentRoom.player1Name || currentRoom.players[0]?.name);
+    const p2Name = normName(currentRoom.player2Name || currentRoom.players[1]?.name);
+    if (myName && p1Name && myName === p1Name && p1Name !== p2Name) return 'P1';
+    if (myName && p2Name && myName === p2Name && p1Name !== p2Name) return 'P2';
     return isSameUserId(currentRoom.hostId, activePlayer.id) ? 'P1' : 'P2';
-  }, [currentRoom, activePlayer.id]);
+  }, [currentRoom, activePlayer.id, activePlayer.name]);
 
   // Real-time WebRTC Live Voice Chat HUD (available to both active players & waiting seat spectators!)
   const voiceChat = useRoomVoiceChat({
@@ -4587,7 +4593,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
                       >
                         <Wifi className="w-3 h-3" />
                         <span>
-                          Live Sync: {tankLiveSyncStatus.activeTanks}/{tankLiveSyncStatus.expectedTanks} Tanks Active
+                          Live Sync: {tankLiveSyncStatus.activeTanks}/{tankLiveSyncStatus.expectedTanks} Tanks Active (v3)
                         </span>
                       </span>
                     )}

@@ -2,22 +2,22 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  *
- * TankMultiplayerEngine — Unified Symmetric Real-Time Networking Engine for Tank Battle 2D
- * Uses a single canonical Firestore document `active_tank_battles/room_{cleanRoomId}` where P1 writes
- * ONLY `p1_state` and P2 writes ONLY `p2_state` every 75ms, paired with 60fps WebRTC DataChannel ("tank-sync")
- * MOVE & SHOOT packets on the existing RTCPeerConnection.
+ * TankMultiplayerEngine (v3) — Unified Real-Time Networking Engine for Tank Battle 2D
+ * Uses a single canonical Firestore document `tank_matches_v3/room_{cleanRoomId}` where P1 writes
+ * ONLY `p1` and P2 writes ONLY `p2` every 65ms, paired with 60fps WebRTC DataChannel ("tank-v3")
+ * MOVE & SHOOT packets on the active RTCPeerConnection.
  */
 
 import { useEffect, useRef } from 'react';
 import {
-  getActiveTankBattleDocId,
+  getTankMatchV3DocId,
   normalizeRoomId,
-  pushActiveTankBattleRoleState,
-  pushActiveTankBattleShot,
-  pushActiveTankBattleWorldState,
   pushFirestoreTankSlice,
-  subscribeToActiveTankBattleRoom,
+  pushTankMatchV3Shot,
+  pushTankMatchV3SlotState,
+  pushTankMatchV3WorldState,
   subscribeToTankBattleRoom,
+  subscribeToTankMatchV3Room,
 } from '../lib/firebase';
 import {
   TankBattleSyncedState,
@@ -159,7 +159,7 @@ export class TankMultiplayerEngine {
 
   public configure(opts: TankEngineOptions): void {
     const cleanRoom = normalizeRoomId(String(opts.roomId || ''));
-    const nextDocId = getActiveTankBattleDocId(cleanRoom);
+    const nextDocId = getTankMatchV3DocId(cleanRoom);
     const effectiveKey = opts.isMultiplayer ? opts.myRole : opts.myPlayerKey;
 
     const roomChanged =
@@ -197,8 +197,8 @@ export class TankMultiplayerEngine {
     const roomCode = this.roomId;
     if (!roomCode || !this.roomDocId) return;
 
-    // 1. Single Canonical Firestore Path: doc(db, "active_tank_battles", `room_${cleanRoomId}`)
-    this.unsubActiveRoom = subscribeToActiveTankBattleRoom(roomCode, (data) => {
+    // 1. Canonical Firestore Path: doc(db, "tank_matches_v3", `room_${cleanRoomId}`)
+    this.unsubActiveRoom = subscribeToTankMatchV3Room(roomCode, (data) => {
       this.applyFirestoreSnapshot(data);
     });
 
@@ -234,17 +234,17 @@ export class TankMultiplayerEngine {
       }
     });
 
-    // 3. Open WebRTC DataChannel ("tank-sync") listener
+    // 3. Open WebRTC DataChannel ("tank-v3") listener
     if (subscribeDataChannel) {
       this.unsubDataChannel = subscribeDataChannel((msg) => {
         this.handleDataChannelPacket(msg);
       });
     }
 
-    // 4. Write ONLY p1_state (if P1) or p2_state (if P2) to active_tank_battles/room_{cleanRoomId} every 75ms
+    // 4. Write ONLY `p1` (if P1) or `p2` (if P2) to tank_matches_v3/room_{cleanRoomId} every 65ms
     this.firestoreTimerId = window.setInterval(() => {
       this.broadcastLocalPlayerTick(false);
-    }, 75);
+    }, 65);
 
     // 5. Emit Live Sync diagnostics every 200ms
     this.statsTimerId = window.setInterval(() => {
@@ -291,9 +291,10 @@ export class TankMultiplayerEngine {
     this.matchRewardClaimedBy = {};
     this.seenShots.clear();
 
-    // Preserve only local entry if already created
-    Object.keys(this.playersByKey).forEach((k) => {
-      if (k !== this.myPlayerKey) {
+    // Preserve local entry and any fresh active remote player seen within 15s
+    const cutoff = Date.now() - TANK_ACTIVE_WINDOW_MS;
+    Object.entries(this.playersByKey).forEach(([k, entry]) => {
+      if (k !== this.myPlayerKey && (!entry || entry.updatedAt <= cutoff)) {
         delete this.playersByKey[k];
       }
     });
@@ -324,7 +325,7 @@ export class TankMultiplayerEngine {
   }
 
   /**
-   * 60fps WebRTC DataChannel ("tank-sync") MOVE frame broadcaster.
+   * 60fps WebRTC DataChannel ("tank-v3") MOVE frame broadcaster.
    */
   public broadcastDataChannelMoveFrame(force = false): void {
     if (!this.isMultiplayer || !this.roomDocId || this.isSpectator || this.finished) return;
@@ -352,18 +353,17 @@ export class TankMultiplayerEngine {
       maxHp: local.maxHp,
       kills: local.kills,
       isAlive: local.isAlive,
-      color: this.myRole === 'P1' ? '#06B6D4' : '#10B981',
+      color: this.myRole === 'P1' ? '#06B6D4' : '#F59E0B',
       spawnProtectionUntil: local.spawnProtectionUntil || 0,
       shieldUntil: local.shieldUntil || 0,
       rapidUntil: local.rapidUntil || 0,
       speedUntil: local.speedUntil || 0,
-      roundStartId: this.roundStartId,
-      updatedAt: now,
+      ts: now,
     });
   }
 
   /**
-   * 75ms Firestore role-state write (`p1_state` or `p2_state` only) + BroadcastChannel mirror.
+   * 65ms Firestore slot write (`p1` or `p2` only) + BroadcastChannel mirror.
    */
   public broadcastLocalPlayerTick(forceFirestore = false): void {
     if (!this.isMultiplayer || !this.roomId || !this.roomDocId || this.isSpectator || this.finished) {
@@ -377,6 +377,7 @@ export class TankMultiplayerEngine {
 
     const wirePlayer = {
       role: this.myRole,
+      slot: this.myRole,
       playerKey: this.myRole,
       uid: local.uid || this.myRole,
       name: this.myDisplayName || local.name,
@@ -391,13 +392,12 @@ export class TankMultiplayerEngine {
       kills: local.kills,
       isAlive: local.isAlive,
       team: 'south' as const,
-      color: this.myRole === 'P1' ? '#06B6D4' : '#10B981',
+      color: this.myRole === 'P1' ? '#06B6D4' : '#F59E0B',
       spawnProtectionUntil: local.spawnProtectionUntil || 0,
       shieldUntil: local.shieldUntil || 0,
       rapidUntil: local.rapidUntil || 0,
       speedUntil: local.speedUntil || 0,
-      roundStartId: this.roundStartId,
-      updatedAt: now,
+      ts: now,
     };
 
     // Fast BroadcastChannel / WS mirror
@@ -410,10 +410,10 @@ export class TankMultiplayerEngine {
       });
     }
 
-    // Firestore doc(db, "active_tank_battles", `room_${cleanRoomId}`) -> p1_state or p2_state
+    // Firestore doc(db, "tank_matches_v3", `room_${cleanRoomId}`) -> p1 or p2
     if (!this.playerWriteInFlight || forceFirestore) {
       this.playerWriteInFlight = true;
-      void pushActiveTankBattleRoleState(this.roomId, this.myRole, wirePlayer).finally(() => {
+      void pushTankMatchV3SlotState(this.roomId, this.myRole, wirePlayer).finally(() => {
         this.playerWriteInFlight = false;
       });
     }
@@ -467,7 +467,7 @@ export class TankMultiplayerEngine {
 
     if (!this.worldWriteInFlight || params.force) {
       this.worldWriteInFlight = true;
-      void pushActiveTankBattleWorldState(this.roomId, {
+      void pushTankMatchV3WorldState(this.roomId, {
         bots: botsWire,
         botShots: params.botShots,
         powerUps: params.powerUps,
@@ -496,7 +496,7 @@ export class TankMultiplayerEngine {
         updatedAt: Date.now(),
       });
     }
-    void pushActiveTankBattleShot(this.roomId, shot);
+    void pushTankMatchV3Shot(this.roomId, shot);
   }
 
   public broadcastBrokenBrick(tileKey: string): void {
@@ -509,7 +509,7 @@ export class TankMultiplayerEngine {
         tileKey,
       });
     }
-    void pushActiveTankBattleWorldState(this.roomId, {
+    void pushTankMatchV3WorldState(this.roomId, {
       destroyedBricks: { [tileKey]: true },
     });
   }
@@ -526,7 +526,7 @@ export class TankMultiplayerEngine {
         byKey: this.myRole,
       });
     }
-    void pushActiveTankBattleWorldState(this.roomId, {
+    void pushTankMatchV3WorldState(this.roomId, {
       claimedPowerUps: { [powerUpId]: this.myRole },
     });
   }
@@ -542,7 +542,7 @@ export class TankMultiplayerEngine {
         dmg,
       });
     }
-    void pushActiveTankBattleWorldState(this.roomId, {
+    void pushTankMatchV3WorldState(this.roomId, {
       botHits: { [hitKey]: dmg },
     });
   }
@@ -566,7 +566,7 @@ export class TankMultiplayerEngine {
       });
     }
 
-    void pushActiveTankBattleWorldState(this.roomId, {
+    void pushTankMatchV3WorldState(this.roomId, {
       finished: true,
       winnerId,
       winnerName,
@@ -588,7 +588,12 @@ export class TankMultiplayerEngine {
     if (slice.players && typeof slice.players === 'object') {
       Object.entries(slice.players).forEach(([key, p]: [string, any]) => {
         if (!p || typeof p !== 'object') return;
-        const role = p.role === 'P1' || key === 'P1' ? 'P1' : p.role === 'P2' || key === 'P2' ? 'P2' : null;
+        const role =
+          p.role === 'P1' || p.slot === 'P1' || key === 'P1'
+            ? 'P1'
+            : p.role === 'P2' || p.slot === 'P2' || key === 'P2'
+            ? 'P2'
+            : null;
         if (role && role !== this.myRole) {
           this.mergeRemoteRoleState(role, p);
         }
@@ -608,7 +613,7 @@ export class TankMultiplayerEngine {
   private handleDataChannelPacket(msg: any): void {
     if (!msg || typeof msg !== 'object') return;
     if (msg.roomDocId && msg.roomDocId !== this.roomDocId) return;
-    if (msg.roomId && getActiveTankBattleDocId(String(msg.roomId)) !== this.roomDocId) return;
+    if (msg.roomId && getTankMatchV3DocId(String(msg.roomId)) !== this.roomDocId) return;
 
     switch (msg.type) {
       case 'MOVE': {
@@ -623,9 +628,9 @@ export class TankMultiplayerEngine {
       case 'PLAYER_STATE': {
         const rawP = msg.player;
         const incomingRole: TankRole | null =
-          rawP?.role === 'P1' || rawP?.playerKey === 'P1'
+          rawP?.role === 'P1' || rawP?.slot === 'P1' || rawP?.playerKey === 'P1'
             ? 'P1'
-            : rawP?.role === 'P2' || rawP?.playerKey === 'P2'
+            : rawP?.role === 'P2' || rawP?.slot === 'P2' || rawP?.playerKey === 'P2'
             ? 'P2'
             : null;
         if (incomingRole && incomingRole !== this.myRole && rawP) {
@@ -720,12 +725,14 @@ export class TankMultiplayerEngine {
       );
     }
 
-    // Strict p1_state & p2_state merge (never overwrite own local state)
-    if (data.p1_state && typeof data.p1_state === 'object' && this.myRole !== 'P1') {
-      this.mergeRemoteRoleState('P1', data.p1_state);
+    // Unconditionally accept p1 & p2 whenever ts > Date.now() - 15000
+    const p1Raw = data.p1 || data.p1_state;
+    const p2Raw = data.p2 || data.p2_state;
+    if (p1Raw && typeof p1Raw === 'object' && this.myRole !== 'P1') {
+      this.mergeRemoteRoleState('P1', p1Raw);
     }
-    if (data.p2_state && typeof data.p2_state === 'object' && this.myRole !== 'P2') {
-      this.mergeRemoteRoleState('P2', data.p2_state);
+    if (p2Raw && typeof p2Raw === 'object' && this.myRole !== 'P2') {
+      this.mergeRemoteRoleState('P2', p2Raw);
     }
     this.emitSyncStats();
 
@@ -807,15 +814,12 @@ export class TankMultiplayerEngine {
 
   private mergeRemoteRoleState(role: TankRole, raw: any): void {
     if (!raw || typeof raw !== 'object' || role === this.myRole) return;
-    if (raw.roundStartId && this.roundStartId && raw.roundStartId !== this.roundStartId) {
-      return;
-    }
 
-    const incomingUpdatedAt = Number(raw.updatedAt ?? raw.ts ?? raw.updatedAtMs ?? 0);
-    if (incomingUpdatedAt <= 0) return;
+    const incomingTs = Number(raw.ts ?? raw.updatedAt ?? raw.updatedAtMs ?? 0);
+    if (incomingTs <= Date.now() - TANK_ACTIVE_WINDOW_MS) return;
 
     const existing = this.playersByKey[role];
-    if (existing && existing.updatedAt > incomingUpdatedAt) return;
+    if (existing && existing.updatedAt > incomingTs) return;
 
     const defaultX = role === 'P1' ? 720 : 880;
     const x = Number(raw.x ?? existing?.x ?? defaultX);
@@ -851,12 +855,12 @@ export class TankMultiplayerEngine {
           ? raw.alive
           : Number(raw.hp ?? 100) > 0,
       team: 'south',
-      color: role === 'P1' ? '#06B6D4' : '#10B981',
+      color: role === 'P1' ? '#06B6D4' : '#F59E0B',
       spawnProtectionUntil: Number(raw.spawnProtectionUntil ?? existing?.spawnProtectionUntil ?? 0),
       shieldUntil: Number(raw.shieldUntil ?? existing?.shieldUntil ?? 0),
       rapidUntil: Number(raw.rapidUntil ?? existing?.rapidUntil ?? 0),
       speedUntil: Number(raw.speedUntil ?? existing?.speedUntil ?? 0),
-      updatedAt: incomingUpdatedAt,
+      updatedAt: incomingTs,
     };
   }
 

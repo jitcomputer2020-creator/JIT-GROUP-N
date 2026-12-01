@@ -159,6 +159,14 @@ service cloud.firestore {
       allow delete: if isValidExistingDoc(roomDocId);
     }
 
+    // 10e. Shared Tank Battle v3 Rooms (/tank_matches_v3)
+    match /tank_matches_v3/{roomDocId} {
+      allow get: if isValidDocId(roomDocId);
+      allow list: if isBoundedQuery();
+      allow create, update: if isValidDocWrite(roomDocId);
+      allow delete: if isValidExistingDoc(roomDocId);
+    }
+
     // 11. Real-Time Random Matchmaking Queue (/jitgroup_matchmaking_queue)
     match /jitgroup_matchmaking_queue/{ticketId} {
       allow get: if isValidDocId(ticketId);

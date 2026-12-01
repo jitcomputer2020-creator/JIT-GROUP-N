@@ -53,12 +53,20 @@ const TANK_SPEED = 180; // px/s
 const BULLET_SPEED = 420; // px/s
 const BOT_BULLET_SPEED = 320; // px/s
 const BOT_BULLET_DAMAGE = 15;
-const BOT_DETECT_RADIUS = 330;
-const NORTH_BOT_MAX_Y = 860; // Keep North bots out of South Base spawn
+const BOT_DETECT_RADIUS = 390;
+const NORTH_BOT_MAX_Y = 930; // Allow patrolling across bridge into mid-field while keeping out of South Base spawn
+const RIVER_TOP_Y = 14 * TILE; // 560
+const RIVER_BOTTOM_Y = 16 * TILE; // 640
+const BRIDGE_CENTER_Y = 15 * TILE; // 600
+const BRIDGE_CROSSINGS = [
+  { minX: 200, maxX: 320, cx: 260 },
+  { minX: 680, maxX: 920, cx: 800 },
+  { minX: 1280, maxX: 1400, cx: 1340 },
+] as const;
 const LANE_BOUNDS: ReadonlyArray<readonly [number, number]> = [
   [80, 390],
-  [410, 770],
-  [830, 1190],
+  [410, 810],
+  [790, 1190],
   [1210, 1520],
 ];
 
@@ -67,7 +75,7 @@ const BULLET_RADIUS = 5;
 const BASE_COOLDOWN_MS = 420;
 const RAPID_COOLDOWN_MS = 190;
 const FLAG_POS = { x: 800, y: 110, radius: 64 };
-const PLAYER_COLORS = ['#06B6D4', '#10B981', '#F59E0B', '#A855F7'];
+const PLAYER_COLORS = ['#06B6D4', '#F59E0B', '#10B981', '#A855F7'];
 
 type TileType = 'E' | 'S' | 'B' | 'W' | 'P' | 'C';
 
@@ -121,10 +129,10 @@ function buildArenaGrid(): TileType[][] {
     }
   };
 
-  // Horizontal River across center (rows 14-15) with 3 tactical bridges
+  // Horizontal River across center (rows 14-15) with wide Center Bridge & 2 tactical side bridges
   setRect(14, 0, 15, COLS - 1, 'W');
   setRect(14, 5, 15, 7, 'P');
-  setRect(14, 18, 15, 21, 'P');
+  setRect(14, 17, 15, 22, 'P');
   setRect(14, 32, 15, 34, 'P');
 
   // North Base Flag Fortification
@@ -134,21 +142,23 @@ function buildArenaGrid(): TileType[][] {
   setRect(5, 17, 5, 18, 'B');
   setRect(5, 21, 5, 22, 'B');
 
-  // North Steel Bunkers & Brick Lanes
+  // North Steel Bunkers & Brick Lanes (leave center bridge corridor cols 17-22 wide open)
   setRect(7, 8, 8, 9, 'S');
   setRect(7, 30, 8, 31, 'S');
   setRect(8, 13, 9, 14, 'B');
   setRect(8, 25, 9, 26, 'B');
   setRect(10, 4, 11, 6, 'B');
+  setRect(10, 14, 11, 15, 'B');
+  setRect(10, 24, 11, 25, 'B');
   setRect(10, 33, 11, 35, 'B');
-  setRect(10, 18, 11, 21, 'B');
 
-  // South Steel & Brick Cover
+  // South Steel & Brick Cover (clear highway onto Center Bridge)
   setRect(18, 12, 19, 13, 'S');
   setRect(18, 26, 19, 27, 'S');
   setRect(19, 5, 20, 7, 'B');
   setRect(19, 32, 20, 34, 'B');
-  setRect(20, 18, 21, 21, 'B');
+  setRect(20, 14, 21, 15, 'B');
+  setRect(20, 24, 21, 25, 'B');
   setRect(23, 10, 24, 11, 'B');
   setRect(23, 28, 24, 29, 'B');
   setRect(25, 17, 25, 22, 'B');
@@ -971,10 +981,10 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
           }
 
           if (!bot.aiRetargetAt || now > bot.aiRetargetAt) {
-            bot.aiRetargetAt = now + 2000 + Math.random() * 1400;
+            bot.aiRetargetAt = now + 1800 + Math.random() * 1400;
             if (nearestTarget && nearestDist <= BOT_DETECT_RADIUS) {
               if (bot.team === 'north') {
-                bot.aiGoalX = clamp(nearestTarget.x, laneMinX - 50, laneMaxX + 50);
+                bot.aiGoalX = clamp(nearestTarget.x, laneMinX - 80, laneMaxX + 80);
                 bot.aiGoalY = clamp(nearestTarget.y, 120, NORTH_BOT_MAX_Y - 20);
               } else {
                 bot.aiGoalX = nearestTarget.x;
@@ -982,12 +992,22 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
               }
             } else {
               const laneCenterX = (laneMinX + laneMaxX) / 2;
-              const zoneX = bot.team === 'north' ? laneCenterX : bot.patrolCenterX ?? 760;
-              const zoneY = bot.patrolCenterY ?? (bot.team === 'north' ? 430 : 620);
+              const zoneX = bot.team === 'north' ? laneCenterX : bot.patrolCenterX ?? 800;
               if (bot.team === 'north') {
-                bot.aiGoalX = clamp(zoneX + (Math.random() - 0.5) * 220, laneMinX, laneMaxX);
-                bot.aiGoalY = clamp(zoneY + (Math.random() - 0.5) * 240, 140, NORTH_BOT_MAX_Y - 30);
+                const crossBridgeSweep = (laneIdx === 1 || laneIdx === 2) && Math.random() < 0.45;
+                if (crossBridgeSweep) {
+                  bot.aiGoalX = clamp(800 + (Math.random() - 0.5) * 180, 695, 905);
+                  bot.aiGoalY =
+                    bot.y < RIVER_TOP_Y
+                      ? clamp(720 + Math.random() * 130, 690, NORTH_BOT_MAX_Y - 30)
+                      : clamp(320 + Math.random() * 140, 180, RIVER_TOP_Y - 40);
+                } else {
+                  const zoneY = bot.patrolCenterY ?? 430;
+                  bot.aiGoalX = clamp(zoneX + (Math.random() - 0.5) * 220, laneMinX, laneMaxX);
+                  bot.aiGoalY = clamp(zoneY + (Math.random() - 0.5) * 220, 140, RIVER_TOP_Y - 35);
+                }
               } else {
+                const zoneY = bot.patrolCenterY ?? 620;
                 bot.aiGoalX = clamp(zoneX + (Math.random() - 0.5) * 260, 100, ARENA_W - 100);
                 bot.aiGoalY = clamp(zoneY + (Math.random() - 0.5) * 220, 140, ARENA_H - 180);
               }
@@ -999,10 +1019,44 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
             bot.team === 'north'
               ? clamp(bot.aiGoalY ?? 430, 120, NORTH_BOT_MAX_Y)
               : bot.aiGoalY ?? 600;
+
+          // Navigate cleanly across the nearest tactical bridge when bot & goal are on opposite sides of the river
+          let navX = gx;
+          let navY = gy;
+          const needSouthCross = bot.y < RIVER_TOP_Y - 12 && gy > RIVER_BOTTOM_Y + 12;
+          const needNorthCross = bot.y > RIVER_BOTTOM_Y + 12 && gy < RIVER_TOP_Y - 12;
+          const insideRiverBand = bot.y >= RIVER_TOP_Y - 18 && bot.y <= RIVER_BOTTOM_Y + 18;
+          if (needSouthCross || needNorthCross) {
+            let chosenBridge: (typeof BRIDGE_CROSSINGS)[number] = BRIDGE_CROSSINGS[1];
+            let bestBridgeScore = Infinity;
+            for (const br of BRIDGE_CROSSINGS) {
+              const sc = Math.abs(bot.x - br.cx) + Math.abs(gx - br.cx) * 0.4;
+              if (sc < bestBridgeScore) {
+                bestBridgeScore = sc;
+                chosenBridge = br;
+              }
+            }
+            if (bot.x < chosenBridge.minX + 18 || bot.x > chosenBridge.maxX - 18) {
+              navX = chosenBridge.cx;
+              navY = needSouthCross ? RIVER_TOP_Y - 36 : RIVER_BOTTOM_Y + 36;
+            } else {
+              navX = chosenBridge.cx;
+              navY = BRIDGE_CENTER_Y;
+            }
+          } else if (insideRiverBand) {
+            const onBridge = BRIDGE_CROSSINGS.find(
+              (br) => bot.x >= br.minX - 6 && bot.x <= br.maxX + 6
+            );
+            if (onBridge) {
+              navX = clamp(gx, onBridge.minX + 22, onBridge.maxX - 22);
+              navY = gy > BRIDGE_CENTER_Y ? RIVER_BOTTOM_Y + 42 : RIVER_TOP_Y - 42;
+            }
+          }
+
           const baseAng =
             bot.team === 'north' && bot.y > NORTH_BOT_MAX_Y
               ? -Math.PI / 2
-              : Math.atan2(gy - bot.y, gx - bot.x);
+              : Math.atan2(navY - bot.y, navX - bot.x);
           const aiSpeed = bot.team === 'north' ? 128 : 155;
           const probeOffsets = [0, 0.55, -0.55, 1.15, -1.15, 1.85, -1.85, Math.PI];
           let chosenAng = bot.angle;
@@ -1611,15 +1665,26 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
           } else if (tile === 'P') {
             ctx.fillStyle = '#0369A1';
             ctx.fillRect(x, y, TILE, TILE);
+            ctx.fillStyle = '#78350F';
+            ctx.fillRect(x, y, TILE, TILE);
             ctx.fillStyle = '#92400E';
-            ctx.fillRect(x + 1, y, TILE - 2, TILE);
-            ctx.fillStyle = '#B45309';
             for (let p = 2; p < TILE; p += 10) {
-              ctx.fillRect(x + 2, y + p, TILE - 4, 6);
+              ctx.fillRect(x + 1, y + p, TILE - 2, 7);
             }
-            ctx.fillStyle = '#D97706';
-            ctx.fillRect(x, y, 3, TILE);
-            ctx.fillRect(x + TILE - 3, y, 3, TILE);
+            // Center lane markings on the wide Center Bridge (cols 19-20 seam)
+            if (c === 19 || c === 20) {
+              ctx.fillStyle = 'rgba(251, 191, 36, 0.45)';
+              ctx.fillRect(c === 19 ? x + TILE - 2 : x, y + 6, 2, 12);
+              ctx.fillRect(c === 19 ? x + TILE - 2 : x, y + 24, 2, 12);
+            }
+            // Outer bridge guard rails only on outermost bridge columns
+            ctx.fillStyle = '#F59E0B';
+            if (c === 5 || c === 17 || c === 32) {
+              ctx.fillRect(x, y, 4, TILE);
+            }
+            if (c === 7 || c === 22 || c === 34) {
+              ctx.fillRect(x + TILE - 4, y, 4, TILE);
+            }
           } else if (tile === 'S') {
             ctx.fillStyle = '#475569';
             ctx.fillRect(x + 1, y + 1, TILE - 2, TILE - 2);
@@ -1707,7 +1772,7 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
         );
       });
 
-      // Unconditionally render BOTH P1 (Cyan) and P2 (Emerald/Gold) whenever active within 15s
+      // Unconditionally render BOTH P1 (Cyan) and P2 (Gold/Yellow) whenever active within 15s
       const activePlayersList: TankPlayerLiveEntry[] = Object.values(playersByKey.current).filter(
         (p) => (p.playerKey === pKey || p.updatedAt > now - ACTIVE_PLAYER_WINDOW_MS) && p.isAlive
       );
@@ -1717,8 +1782,8 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
         const drawX = isSelf ? p.x : p.renderX;
         const drawY = isSelf ? p.y : p.renderY;
         const drawAngle = isSelf ? p.turretAngle ?? p.angle : p.renderAngle;
-        const primaryColor = isP1 ? '#06B6D4' : '#10B981';
-        const accentColor = isP1 ? '#A5F3FC' : '#FDE68A';
+        const primaryColor = isP1 ? '#06B6D4' : '#F59E0B';
+        const accentColor = isP1 ? '#A5F3FC' : '#FDE047';
         drawTankSprite(
           ctx,
           {
@@ -1795,9 +1860,13 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
           const sx = mmW / ARENA_W;
           const sy = mmH / ARENA_H;
 
-          // River strip
+          // River strip + 3 passable bridges (including wide Center Bridge)
           mmCtx.fillStyle = 'rgba(14, 165, 233, 0.48)';
           mmCtx.fillRect(0, 14 * TILE * sy, mmW, 2 * TILE * sy);
+          mmCtx.fillStyle = '#D97706';
+          BRIDGE_CROSSINGS.forEach((br) => {
+            mmCtx.fillRect(br.minX * sx, 14 * TILE * sy, (br.maxX - br.minX) * sx, 2 * TILE * sy);
+          });
 
           // South Base pad indicator
           mmCtx.fillStyle = 'rgba(59, 130, 246, 0.25)';
@@ -1818,17 +1887,17 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
             mmCtx.fill();
           });
 
-          // Both P1 (Cyan) & P2 (Emerald/Gold) Player Dots on Minimap
+          // Both P1 (Cyan) & P2 (Gold/Yellow) Player Dots on Minimap
           activePlayersList.forEach((p) => {
             const isSelf = p.playerKey === pKey;
             const isP1 = p.role === 'P1' || p.playerKey === 'P1';
             const dotX = isSelf ? p.x : p.renderX;
             const dotY = isSelf ? p.y : p.renderY;
-            mmCtx.fillStyle = isP1 ? '#06B6D4' : '#10B981';
+            mmCtx.fillStyle = isP1 ? '#06B6D4' : '#F59E0B';
             mmCtx.beginPath();
             mmCtx.arc(dotX * sx, dotY * sy, isSelf ? 4.3 : 3.9, 0, Math.PI * 2);
             mmCtx.fill();
-            mmCtx.strokeStyle = isP1 ? '#FFFFFF' : '#FDE68A';
+            mmCtx.strokeStyle = isP1 ? '#FFFFFF' : '#FDE047';
             mmCtx.lineWidth = 1.2;
             mmCtx.stroke();
           });
@@ -1947,7 +2016,7 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
               }`}
             >
               <Wifi className="w-3 h-3" />
-              Live Sync: {hudState.activeTanks}/{hudState.expectedTanks} Tanks Active
+              Live Sync: {hudState.activeTanks}/{hudState.expectedTanks} Tanks Active (v3)
             </span>
           )}
 

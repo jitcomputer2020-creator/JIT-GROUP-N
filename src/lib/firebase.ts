@@ -92,6 +92,7 @@ export const COL = {
   tankMatches: 'tankMatches',
   tankLiveRooms: 'tank_live_rooms',
   activeTankBattles: 'active_tank_battles',
+  tankMatchesV3: 'tank_matches_v3',
   matchmakingQueue: 'jitgroup_matchmaking_queue',
   friendRequests: 'jitgroup_friend_requests',
   notifications: 'jitgroup_notifications',
@@ -5353,6 +5354,157 @@ export function subscribeToActiveTankBattleRoom(
   );
 }
 
+export function getTankMatchV3DocId(roomCode: string | undefined | null): string {
+  const cleanRoomId = String(roomCode || '').replace(/\D/g, '');
+  if (cleanRoomId.length > 0) {
+    return `room_${cleanRoomId}`;
+  }
+  const fallbackAlpha = String(roomCode || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9_-]/g, '');
+  return fallbackAlpha ? `room_${fallbackAlpha}` : '';
+}
+
+export async function pushTankMatchV3SlotState(
+  roomCode: string,
+  mySlot: 'P1' | 'P2',
+  slotState: Record<string, any>
+): Promise<void> {
+  const roomDocId = getTankMatchV3DocId(roomCode);
+  if (!roomDocId) return;
+  const fieldKey = mySlot === 'P1' ? 'p1' : 'p2';
+  const nowMs = Number(slotState?.ts || Date.now());
+  const safeSlot = toFirestoreSafeValue(
+    {
+      ...slotState,
+      slot: mySlot,
+      ts: nowMs,
+    },
+    false
+  );
+  try {
+    await setDoc(
+      doc(db, COL.tankMatchesV3, roomDocId),
+      {
+        roomId: roomDocId,
+        [fieldKey]: safeSlot,
+      },
+      { merge: true }
+    );
+  } catch (err: any) {
+    if (err?.code !== 'permission-denied') {
+      console.warn('pushTankMatchV3SlotState notice:', err);
+    }
+  }
+}
+
+export async function pushTankMatchV3WorldState(
+  roomCode: string,
+  worldPatch: Record<string, any>
+): Promise<void> {
+  const roomDocId = getTankMatchV3DocId(roomCode);
+  if (!roomDocId || !worldPatch || typeof worldPatch !== 'object') return;
+  const safePatch = toFirestoreSafeValue(
+    {
+      ...worldPatch,
+      roomId: roomDocId,
+      updatedAt: Date.now(),
+    },
+    false
+  );
+  try {
+    await setDoc(doc(db, COL.tankMatchesV3, roomDocId), safePatch, { merge: true });
+  } catch (err: any) {
+    if (err?.code !== 'permission-denied') {
+      console.warn('pushTankMatchV3WorldState notice:', err);
+    }
+  }
+}
+
+export async function pushTankMatchV3Shot(
+  roomCode: string,
+  shot: Record<string, any>
+): Promise<void> {
+  const roomDocId = getTankMatchV3DocId(roomCode);
+  if (!roomDocId || !shot?.id) return;
+  const safeShot = toFirestoreSafeValue(shot, false);
+  try {
+    await setDoc(
+      doc(db, COL.tankMatchesV3, roomDocId),
+      {
+        roomId: roomDocId,
+        recentShots: arrayUnion(safeShot),
+      },
+      { merge: true }
+    );
+  } catch {
+    // non-fatal
+  }
+}
+
+export async function resetTankMatchV3RoomState(
+  roomCode: string,
+  roundStartId: string,
+  countdownStartedAt: number,
+  bots: Record<string, any>
+): Promise<void> {
+  const roomDocId = getTankMatchV3DocId(roomCode);
+  if (!roomDocId) return;
+  const safeDoc = toFirestoreSafeValue(
+    {
+      roomId: roomDocId,
+      roundStartId,
+      countdownStartedAt,
+      matchStartedAt: countdownStartedAt + 3000,
+      bots: bots || buildDefaultTankBotsMap(countdownStartedAt),
+      botShots: [],
+      recentShots: [],
+      powerUps: [],
+      destroyedBricks: {},
+      claimedPowerUps: {},
+      botHits: {},
+      flagUnlocked: false,
+      finished: false,
+      winnerId: null,
+      winnerName: null,
+      matchRewardClaimedBy: {},
+      updatedAt: countdownStartedAt,
+    },
+    false
+  );
+  try {
+    await setDoc(doc(db, COL.tankMatchesV3, roomDocId), safeDoc);
+  } catch (err: any) {
+    if (err?.code !== 'permission-denied') {
+      console.warn('resetTankMatchV3RoomState notice:', err);
+    }
+  }
+}
+
+export function subscribeToTankMatchV3Room(
+  roomCode: string,
+  onSnapshotData: (data: Record<string, any>) => void
+): Unsubscribe {
+  const roomDocId = getTankMatchV3DocId(roomCode);
+  if (!roomDocId) return () => {};
+  return onSnapshot(
+    doc(db, COL.tankMatchesV3, roomDocId),
+    (snap) => {
+      if (!snap.exists()) return;
+      const data = snap.data();
+      if (data && typeof data === 'object') {
+        onSnapshotData(data as Record<string, any>);
+      }
+    },
+    (err) => {
+      if ((err as any)?.code !== 'permission-denied') {
+        console.warn('subscribeToTankMatchV3Room notice:', err);
+      }
+    }
+  );
+}
+
 export function subscribeToTankLiveRoom(
   roomId: string,
   onSnapshotData: (data: Record<string, any>) => void
@@ -5421,6 +5573,12 @@ export async function rematchFirestoreGameRoom(
           (initialTankState.bots as Record<string, any>) || {}
         ),
         resetActiveTankBattleRoomState(
+          cleanCode,
+          roundStartId,
+          countdownStartedAt,
+          (initialTankState.bots as Record<string, any>) || {}
+        ),
+        resetTankMatchV3RoomState(
           cleanCode,
           roundStartId,
           countdownStartedAt,

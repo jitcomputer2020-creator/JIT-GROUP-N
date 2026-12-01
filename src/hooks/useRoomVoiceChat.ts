@@ -653,6 +653,7 @@ export function useRoomVoiceChat({
         if (
           !event.channel ||
           (event.channel.label &&
+            event.channel.label !== 'tank-v3' &&
             event.channel.label !== 'tank-sync' &&
             event.channel.label !== 'tank-live-sync')
         ) {
@@ -698,9 +699,14 @@ export function useRoomVoiceChat({
       if (!pc || pc.signalingState !== 'stable') return;
       try {
         const existingDc = dataChannelsRef.current.get(normalizedTargetId);
-        if (!existingDc || existingDc.readyState === 'closed' || existingDc.readyState === 'closing') {
+        if (
+          !existingDc ||
+          existingDc.readyState === 'closed' ||
+          existingDc.readyState === 'closing' ||
+          existingDc.label !== 'tank-v3'
+        ) {
           try {
-            const dc = pc.createDataChannel('tank-sync', {
+            const dc = pc.createDataChannel('tank-v3', {
               ordered: false,
               maxRetransmits: 0,
             });
