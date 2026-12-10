@@ -483,15 +483,19 @@ export const SocialProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setFriendsHydratedForUserId(uid);
     });
 
-    const unsubNotifs = subscribeToFirestoreNotifications(uid, (items) => {
-      setCloudNotifications(items);
-    });
+    const unsubNotifs = subscribeToFirestoreNotifications(
+      uid,
+      (items) => {
+        setCloudNotifications(items);
+      },
+      currentUser?.contactNumber
+    );
 
     return () => {
       unsubReqs();
       unsubNotifs();
     };
-  }, [currentUser?.id, demoRemovedIds]);
+  }, [currentUser?.id, currentUser?.contactNumber, demoRemovedIds]);
 
   // Keep user's local Campus Friends stat synced with live accepted friendIds once Firestore hydrates
   useEffect(() => {

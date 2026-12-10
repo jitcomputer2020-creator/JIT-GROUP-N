@@ -26,7 +26,6 @@ import {
   serverTimestamp,
   Timestamp,
 } from 'firebase/firestore/lite';
-import firebaseConfig from '../../firebase-applet-config.json';
 import {
   UserProfile,
   LeaderboardEntry,
@@ -39,7 +38,18 @@ import {
   GlobalAnnouncement,
 } from '../types';
 
-const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
+const PRODUCTION_JIT_FIREBASE_CONFIG = {
+  apiKey: 'AIzaSyA3eprZ70XeMUV_8rFFRTJLcuSKowF5R9M',
+  authDomain: 'jit-homepage.firebaseapp.com',
+  projectId: 'jit-homepage',
+  storageBucket: 'jit-homepage.firebasestorage.app',
+  messagingSenderId: '472549380077',
+  appId: '1:472549380077:web:8035a0c4261426ffac61e4',
+  measurementId: 'G-K9P6MGDQEE',
+} as const;
+
+const existingJitApp = getApps().find((a) => a.options?.projectId === PRODUCTION_JIT_FIREBASE_CONFIG.projectId);
+const app = existingJitApp || initializeApp(PRODUCTION_JIT_FIREBASE_CONFIG, getApps().length ? 'jit-homepage-node' : undefined);
 export const dbLite = getFirestore(app);
 
 export const COL = {

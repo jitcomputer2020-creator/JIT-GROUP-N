@@ -40,6 +40,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 }) => {
   const { currentUser, claimDailyReward } = useAuth();
   const [isClaiming, setIsClaiming] = useState(false);
+  const [claimError, setClaimError] = useState<string | null>(null);
   const [remainingMs, setRemainingMs] = useState<number>(() =>
     getDailyClaimRemainingMs(currentUser)
   );
@@ -79,10 +80,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const handleClaim = async () => {
     if (!currentUser || isClaiming || remainingMs > 0) return;
     setIsClaiming(true);
+    setClaimError(null);
     try {
       const res = await claimDailyReward();
       if (res.remainingMs && res.remainingMs > 0) {
         setRemainingMs(res.remainingMs);
+      } else if (!res.success && res.error) {
+        setClaimError(res.error);
+        setTimeout(() => setClaimError(null), 4500);
       }
     } finally {
       setIsClaiming(false);
@@ -216,6 +221,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <span>{isClaiming ? 'Claiming...' : 'Claim +50 JIT Points'}</span>
           )}
         </button>
+        {claimError && (
+          <p className="mt-2 text-[10px] font-medium text-red-600 dark:text-red-400 leading-snug">
+            {claimError}
+          </p>
+        )}
       </div>
 
       {/* 180-Day Automated Policy Card */}

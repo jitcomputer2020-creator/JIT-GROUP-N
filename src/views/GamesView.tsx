@@ -2274,12 +2274,10 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
     clearRollTimers();
     try {
       const localPlayer = activePlayerRef.current;
-      const pool = INITIAL_FRIENDS.filter((f) => f.id !== localPlayer.id);
-      const demo = pool[Math.floor(Math.random() * pool.length)] || INITIAL_FRIENDS[0];
       const botPlayer = {
-        id: `bot_demo_${demo.id}`,
-        name: demo.fullName,
-        avatar: demo.avatarUrl || APP_CONFIG.logoUrl,
+        id: 'bot_demo_smart_ai',
+        name: 'Smart AI Bot',
+        avatar: APP_CONFIG.logoUrl,
       };
       await releasePublicQueueSlotIfOwner(
         selectedGameRef.current,
@@ -3653,7 +3651,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
       return;
     }
 
-    const botName = room.players[1]?.name || 'Demo Challenger';
+    const botName = room.players[1]?.name || 'Smart AI Bot';
     const timer = window.setTimeout(() => {
       const liveRoom = currentRoomRef.current;
       if (!liveRoom || liveRoom.roomCode !== room.roomCode || !liveRoom.isBotMatch || liveRoom.status === 'finished') {
@@ -5485,8 +5483,8 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
                 firebaseAuthUid={firebaseAuthUid}
                 isWaitingSpectator={isWaitingSpectator}
                 syncedState={spinSyncedState}
-                onSyncSpin={(nextState, nextTurnId, status) =>
-                  broadcastRoomMove('SPIN_MOVE', nextState, nextTurnId, status)
+                onSyncSpin={(nextState, nextTurnId, status, meta) =>
+                  broadcastRoomMove('SPIN_MOVE', nextState, nextTurnId, status, meta)
                 }
                 onSpinReward={async (pts, label) => {
                   await triggerGameAward(`spin_${Date.now()}`, {

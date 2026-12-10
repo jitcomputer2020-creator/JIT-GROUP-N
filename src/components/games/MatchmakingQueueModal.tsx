@@ -27,25 +27,38 @@ export const MatchmakingQueueModal: React.FC<MatchmakingQueueModalProps> = ({
   onPlayBotNow,
 }) => {
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const autoTriggeredRef = React.useRef(false);
+  const onBotTriggerRef = React.useRef(onPlayBotNow || onFallbackToAI);
+  onBotTriggerRef.current = onPlayBotNow || onFallbackToAI;
+  const autoBotWaitSeconds = 5;
 
   useEffect(() => {
     if (!isOpen) {
       setElapsedSeconds(0);
+      autoTriggeredRef.current = false;
       return;
     }
     setElapsedSeconds(0);
+    autoTriggeredRef.current = false;
     const interval = window.setInterval(() => {
       setElapsedSeconds((prev) => prev + 1);
     }, 1000);
     return () => window.clearInterval(interval);
   }, [isOpen]);
 
+  useEffect(() => {
+    if (!isOpen || autoTriggeredRef.current) return;
+    if (elapsedSeconds >= autoBotWaitSeconds) {
+      autoTriggeredRef.current = true;
+      onBotTriggerRef.current();
+    }
+  }, [isOpen, elapsedSeconds, autoBotWaitSeconds]);
+
   if (!isOpen) return null;
 
   const gameMeta = APP_CONFIG.games.find((g) => g.id === gameId);
   const mins = String(Math.floor(elapsedSeconds / 60)).padStart(2, '0');
   const secs = String(elapsedSeconds % 60).padStart(2, '0');
-  const autoBotWaitSeconds = gameId === 'tank_battle' ? 5 : 15;
   const remainingAutoBotSeconds = Math.max(0, autoBotWaitSeconds - elapsedSeconds);
 
   return (
@@ -86,7 +99,7 @@ export const MatchmakingQueueModal: React.FC<MatchmakingQueueModalProps> = ({
             Searching for Player...
           </h4>
           <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 max-w-xs">
-            Pairing you automatically into a shared live room, or matching an active Demo Challenger if no online player joins within {remainingAutoBotSeconds}s.
+            Pairing you automatically into a shared live room, or matching a Smart AI Bot if no online player joins within {remainingAutoBotSeconds}s.
           </p>
 
           <div className="mt-4 flex items-center gap-3">

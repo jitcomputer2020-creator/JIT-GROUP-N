@@ -44,7 +44,6 @@ import {
   Timestamp,
   Unsubscribe,
 } from 'firebase/firestore';
-import firebaseConfig from '../../firebase-applet-config.json';
 import { detectExpressBackendAvailable, safeFetchJson } from '../utils/safeFetch';
 import {
   isPlaceholderOrInvalidMediaString,
@@ -76,7 +75,19 @@ import {
   TankBattleSyncedState,
 } from '../types/multiplayer';
 
-const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
+export const PRODUCTION_JIT_PROJECT_ID = 'jit-homepage';
+const PRODUCTION_JIT_FIREBASE_CONFIG = {
+  apiKey: 'AIzaSyA3eprZ70XeMUV_8rFFRTJLcuSKowF5R9M',
+  authDomain: 'jit-homepage.firebaseapp.com',
+  projectId: PRODUCTION_JIT_PROJECT_ID,
+  storageBucket: 'jit-homepage.firebasestorage.app',
+  messagingSenderId: '472549380077',
+  appId: '1:472549380077:web:8035a0c4261426ffac61e4',
+  measurementId: 'G-K9P6MGDQEE',
+} as const;
+
+const existingJitApp = getApps().find((a) => a.options?.projectId === PRODUCTION_JIT_PROJECT_ID);
+const app = existingJitApp || initializeApp(PRODUCTION_JIT_FIREBASE_CONFIG, getApps().length ? 'jit-homepage-live' : undefined);
 export const db = getFirestore(app);
 export const auth = getAuth(app);
 
@@ -182,15 +193,94 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
-// Validate connection on boot using getDocFromServer
-export async function testFirestoreConnection(): Promise<void> {
+export type FirestoreConnectionState = 'connecting' | 'connected' | 'error';
+
+let currentConnectionState: FirestoreConnectionState =
+  typeof navigator !== 'undefined' && navigator.onLine === false ? 'error' : 'connecting';
+let currentConnectionError: string | null =
+  currentConnectionState === 'error' ? 'Browser is offline.' : null;
+const connectionListeners = new Set<
+  (status: { state: FirestoreConnectionState; error: string | null; projectId: string }) => void
+>();
+
+function emitConnectionState() {
+  const payload = {
+    state: currentConnectionState,
+    error: currentConnectionError,
+    projectId: PRODUCTION_JIT_PROJECT_ID,
+  };
+  connectionListeners.forEach((cb) => {
+    try {
+      cb(payload);
+    } catch {
+      // ignore listener errors
+    }
+  });
+}
+
+export function getFirestoreConnectionState(): {
+  state: FirestoreConnectionState;
+  error: string | null;
+  projectId: string;
+} {
+  return {
+    state: currentConnectionState,
+    error: currentConnectionError,
+    projectId: PRODUCTION_JIT_PROJECT_ID,
+  };
+}
+
+export function subscribeToFirestoreConnectionStatus(
+  listener: (status: { state: FirestoreConnectionState; error: string | null; projectId: string }) => void
+): () => void {
+  connectionListeners.add(listener);
+  listener(getFirestoreConnectionState());
+  return () => {
+    connectionListeners.delete(listener);
+  };
+}
+
+// Validate connection against live jit-homepage Firestore using getDocFromServer
+export async function checkFirestoreConnectionNow(): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    currentConnectionState = 'error';
+    currentConnectionError = 'Device is offline. Live Firebase sync paused.';
+    emitConnectionState();
+    return false;
+  }
+  currentConnectionState = 'connecting';
+  emitConnectionState();
   try {
     await getDocFromServer(doc(db, COL.test, 'connection'));
+    currentConnectionState = 'connected';
+    currentConnectionError = null;
+    emitConnectionState();
+    return true;
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
-    }
+    const msg = error instanceof Error ? error.message : 'Unable to reach Firebase Firestore.';
+    currentConnectionState = 'error';
+    currentConnectionError = msg.includes('offline')
+      ? 'Unable to connect to live Firebase (jit-homepage).'
+      : msg;
+    emitConnectionState();
+    console.error('Firebase live sync error:', msg);
+    return false;
   }
+}
+
+export async function testFirestoreConnection(): Promise<void> {
+  await checkFirestoreConnectionNow();
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('online', () => {
+    void checkFirestoreConnectionNow();
+  });
+  window.addEventListener('offline', () => {
+    currentConnectionState = 'error';
+    currentConnectionError = 'Device offline. Waiting for internet connection.';
+    emitConnectionState();
+  });
 }
 
 export function normalizeDigitsOnly(phone: string): string {
@@ -951,9 +1041,25 @@ export async function updateCloudProfile(
   }
 }
 
+async function getFirestoreServerNowMs(userId: string): Promise<number> {
+  const safeId = (userId || 'anon').replace(/[^a-zA-Z0-9_\-.@:]/g, '_').slice(0, 80);
+  const clockRef = doc(db, COL.test, `clock_${safeId}`);
+  await setDoc(clockRef, {
+    uid: safeId,
+    ts: serverTimestamp(),
+  });
+  const serverSnap = await getDocFromServer(clockRef);
+  const tsVal = serverSnap.data()?.ts;
+  if (tsVal && typeof tsVal.toMillis === 'function') {
+    return tsVal.toMillis();
+  }
+  return Date.now();
+}
+
 /**
  * Atomically enforces the strict 24-hour cooldown for Daily +50 Pts rewards
- * inside Firestore (`users/{userId}` and `profiles/{userId}`) via transaction.
+ * inside Firestore (`users/{userId}` and `profiles/{userId}`) calibrated with
+ * live Firestore server time. Refuses fake offline crediting if Firebase is unreachable.
  */
 export async function claimCloudDailyReward(
   profile: UserProfile,
@@ -963,7 +1069,8 @@ export async function claimCloudDailyReward(
   lastDailyClaimAt: number;
   rewardPoints: number;
   streakDays: number;
-  offlineFallback?: boolean;
+  offlineError?: boolean;
+  error?: string;
 }> {
   const userRef = doc(db, COL.users, profile.id);
   const profileRef = doc(db, COL.profiles, profile.id);
@@ -973,20 +1080,34 @@ export async function claimCloudDailyReward(
   const indexRef = phoneKey && phoneKey.length >= 7 ? doc(db, COL.phoneIndex, phoneKey) : null;
 
   try {
+    const serverNowMs = await getFirestoreServerNowMs(profile.id);
+    currentConnectionState = 'connected';
+    currentConnectionError = null;
+    emitConnectionState();
+
     const result = await runTransaction(db, async (tx) => {
       const [userSnap, profileSnap] = await Promise.all([tx.get(userRef), tx.get(profileRef)]);
       const userData = userSnap.exists() ? userSnap.data() : {};
       const profileData = profileSnap.exists() ? profileSnap.data() : {};
 
+      const userTsMs =
+        userData?.lastDailyClaimTs && typeof userData.lastDailyClaimTs.toMillis === 'function'
+          ? userData.lastDailyClaimTs.toMillis()
+          : 0;
+      const profileTsMs =
+        profileData?.lastDailyClaimTs && typeof profileData.lastDailyClaimTs.toMillis === 'function'
+          ? profileData.lastDailyClaimTs.toMillis()
+          : 0;
       const serverLastClaimAt = Math.max(
+        userTsMs,
+        profileTsMs,
         Number(userData?.lastDailyClaimAt || 0),
         Number(profileData?.lastDailyClaimAt || 0)
       );
       const localLastClaimAt = Number(profile.lastDailyClaimAt || 0);
       const authoritativeLastClaim = Math.max(serverLastClaimAt, localLastClaimAt);
 
-      const nowMs = Date.now();
-      if (authoritativeLastClaim > 0 && nowMs - authoritativeLastClaim < DAILY_CLAIM_COOLDOWN_MS) {
+      if (authoritativeLastClaim > 0 && serverNowMs - authoritativeLastClaim < DAILY_CLAIM_COOLDOWN_MS) {
         const currentStats = sanitizeStats(profileData?.stats || userData?.stats || profile.stats);
         return {
           allowed: false,
@@ -997,7 +1118,7 @@ export async function claimCloudDailyReward(
       }
 
       const baseStats = sanitizeStats(profileData?.stats || userData?.stats || profile.stats);
-      const elapsedSinceLast = authoritativeLastClaim > 0 ? nowMs - authoritativeLastClaim : 0;
+      const elapsedSinceLast = authoritativeLastClaim > 0 ? serverNowMs - authoritativeLastClaim : 0;
       const nextStreak =
         authoritativeLastClaim > 0 && elapsedSinceLast <= DAILY_STREAK_GRACE_MS
           ? Math.max(1, baseStats.streakDays) + 1
@@ -1008,13 +1129,13 @@ export async function claimCloudDailyReward(
         rewardPoints: nextPoints,
         streakDays: nextStreak,
       };
-      const nowIso = new Date(nowMs).toISOString();
+      const nowIso = new Date(serverNowMs).toISOString();
 
       const updatedProfile: UserProfile = {
         ...profile,
         lastLoginAt: nowIso,
         lastLogin: nowIso,
-        lastDailyClaimAt: nowMs,
+        lastDailyClaimAt: serverNowMs,
         stats: nextStats,
       };
 
@@ -1029,7 +1150,8 @@ export async function claimCloudDailyReward(
         lastLoginAt: nowIso,
         lastLogin: nowIso,
         lastActiveAt: serverTimestamp(),
-        lastDailyClaimAt: nowMs,
+        lastDailyClaimAt: serverNowMs,
+        lastDailyClaimTs: serverTimestamp(),
         stats: nextStats,
       };
 
@@ -1063,7 +1185,7 @@ export async function claimCloudDailyReward(
 
       return {
         allowed: true,
-        lastDailyClaimAt: nowMs,
+        lastDailyClaimAt: serverNowMs,
         rewardPoints: nextStats.rewardPoints,
         streakDays: nextStats.streakDays,
       };
@@ -1074,29 +1196,16 @@ export async function claimCloudDailyReward(
     if (err?.code === 'permission-denied') {
       handleFirestoreError(err, OperationType.WRITE, `users/${profile.id}`);
     }
-    console.warn('claimCloudDailyReward offline fallback:', err);
-    const nowMs = Date.now();
-    const prevClaimAt = Number(profile.lastDailyClaimAt || 0);
-    if (prevClaimAt > 0 && nowMs - prevClaimAt < DAILY_CLAIM_COOLDOWN_MS) {
-      return {
-        allowed: false,
-        lastDailyClaimAt: prevClaimAt,
-        rewardPoints: profile.stats.rewardPoints,
-        streakDays: profile.stats.streakDays,
-        offlineFallback: true,
-      };
-    }
-    const elapsed = prevClaimAt > 0 ? nowMs - prevClaimAt : 0;
-    const nextStreak =
-      prevClaimAt > 0 && elapsed <= DAILY_STREAK_GRACE_MS
-        ? Math.max(1, profile.stats.streakDays) + 1
-        : 1;
+    currentConnectionState = 'error';
+    currentConnectionError = 'Live Firebase connection required to claim daily rewards.';
+    emitConnectionState();
     return {
-      allowed: true,
-      lastDailyClaimAt: nowMs,
-      rewardPoints: Math.min(1000000, (profile.stats.rewardPoints || 0) + pointsToAdd),
-      streakDays: nextStreak,
-      offlineFallback: true,
+      allowed: false,
+      lastDailyClaimAt: Number(profile.lastDailyClaimAt || 0),
+      rewardPoints: profile.stats.rewardPoints,
+      streakDays: profile.stats.streakDays,
+      offlineError: true,
+      error: 'Live Firebase connection required to claim daily rewards. Please check your connection and retry.',
     };
   }
 }
@@ -6364,45 +6473,92 @@ export function subscribeToFirestoreFriendRequests(
 
 export function subscribeToFirestoreNotifications(
   userId: string,
-  onNotifications: (items: InAppNotification[]) => void
+  onNotifications: (items: InAppNotification[]) => void,
+  contactNumber?: string
 ): Unsubscribe {
   if (!userId) return () => {};
-  const q = query(collection(db, COL.notifications), where('userId', '==', userId), limit(60));
-  return onSnapshot(
-    q,
+
+  const byIdDocs = new Map<string, InAppNotification>();
+  const byPhoneDocs = new Map<string, InAppNotification>();
+
+  const toNotification = (docId: string, data: Record<string, any>): InAppNotification => {
+    const ms = Number(data.createdAtMs || 0);
+    const iso = String(data.createdAtIso || '');
+    return {
+      id: String(data.id || docId),
+      userId: String(data.userId || userId),
+      fromUserId: typeof data.fromUserId === 'string' ? data.fromUserId : undefined,
+      fromUserName: typeof data.fromUserName === 'string' ? data.fromUserName : undefined,
+      fromUserAvatar: typeof data.fromUserAvatar === 'string' ? data.fromUserAvatar : undefined,
+      type: (data.type as InAppNotification['type']) || 'friend_request',
+      title: String(data.title || 'Notification'),
+      message: String(data.message || ''),
+      createdAt: iso
+        ? new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        : 'Just now',
+      createdAtIso: iso,
+      createdAtMs: ms,
+      isRead: Boolean(data.isRead),
+      ...(typeof data.roomId === 'string' ? { roomId: data.roomId } : {}),
+      ...(typeof data.gameId === 'string' ? { gameId: data.gameId } : {}),
+      ...(typeof data.gameName === 'string' ? { gameName: data.gameName } : {}),
+    };
+  };
+
+  const emitMerged = () => {
+    const merged = new Map<string, InAppNotification>();
+    byIdDocs.forEach((v, k) => merged.set(k, v));
+    byPhoneDocs.forEach((v, k) => merged.set(k, v));
+    const items = Array.from(merged.values()).sort(
+      (a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0)
+    );
+    onNotifications(items);
+  };
+
+  const qById = query(collection(db, COL.notifications), where('userId', '==', userId), limit(60));
+  const unsubId = onSnapshot(
+    qById,
     (snap) => {
-      const items: InAppNotification[] = [];
+      byIdDocs.clear();
       snap.forEach((d) => {
-        const data = d.data();
-        const ms = Number(data.createdAtMs || 0);
-        const iso = String(data.createdAtIso || '');
-        items.push({
-          id: String(data.id || d.id),
-          userId: String(data.userId || userId),
-          fromUserId: typeof data.fromUserId === 'string' ? data.fromUserId : undefined,
-          fromUserName: typeof data.fromUserName === 'string' ? data.fromUserName : undefined,
-          fromUserAvatar: typeof data.fromUserAvatar === 'string' ? data.fromUserAvatar : undefined,
-          type: (data.type as InAppNotification['type']) || 'friend_request',
-          title: String(data.title || 'Notification'),
-          message: String(data.message || ''),
-          createdAt: iso
-            ? new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-            : 'Just now',
-          createdAtIso: iso,
-          createdAtMs: ms,
-          isRead: Boolean(data.isRead),
-          ...(typeof data.roomId === 'string' ? { roomId: data.roomId } : {}),
-          ...(typeof data.gameId === 'string' ? { gameId: data.gameId } : {}),
-          ...(typeof data.gameName === 'string' ? { gameName: data.gameName } : {}),
-        });
+        const item = toNotification(d.id, d.data());
+        byIdDocs.set(item.id, item);
       });
-      items.sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
-      onNotifications(items);
+      emitMerged();
     },
     (err) => {
       console.warn('notifications onSnapshot notice:', err);
     }
   );
+
+  const phone10 = normalizePhone10(contactNumber || '');
+  let unsubPhone: Unsubscribe | null = null;
+  if (phone10 && phone10.length >= 7) {
+    const qByPhone = query(
+      collection(db, COL.notifications),
+      where('recipientPhone10', '==', phone10),
+      limit(60)
+    );
+    unsubPhone = onSnapshot(
+      qByPhone,
+      (snap) => {
+        byPhoneDocs.clear();
+        snap.forEach((d) => {
+          const item = toNotification(d.id, d.data());
+          byPhoneDocs.set(item.id, item);
+        });
+        emitMerged();
+      },
+      (err) => {
+        console.warn('notifications phone10 onSnapshot notice:', err);
+      }
+    );
+  }
+
+  return () => {
+    unsubId();
+    unsubPhone?.();
+  };
 }
 
 export async function markFirestoreNotificationRead(notificationId: string): Promise<void> {
@@ -7133,9 +7289,11 @@ export async function sendGameInviteToFriend(params: {
   const inviteMsg = `${senderName} invited you to play ${cleanGameName} (Room #${cleanRoom})`;
 
   const notifId = `notif_gi_${nowMs}_${Math.random().toString(36).slice(2, 7)}`.slice(0, 120);
+  const recipientPhone10 = normalizePhone10(friend.contactNumber || '');
   await setDoc(doc(db, COL.notifications, notifId), {
     id: notifId,
     userId: friend.id,
+    ...(recipientPhone10 && recipientPhone10.length >= 7 ? { recipientPhone10 } : {}),
     fromUserId: fromUser.id,
     fromUserName: senderName,
     fromUserAvatar: senderAvatar,

@@ -45,7 +45,8 @@ interface SpinWheelGameProps {
   onSyncSpin?: (
     nextState: SpinSyncedState,
     nextTurnId: string,
-    status: 'playing' | 'active' | 'finished'
+    status: 'playing' | 'active' | 'finished',
+    meta?: { bypassTurnGuard?: boolean; actorIdOverride?: string }
   ) => void;
   onRequestRematch?: () => void;
   onSpinReward: (points: number, label: string) => Promise<void>;
@@ -197,6 +198,166 @@ export const SpinWheelGame: React.FC<SpinWheelGameProps> = ({
     applySpinSnapshot(syncedState);
   }, [isMultiplayer, syncedState, applySpinSnapshot]);
 
+  const executeSpinForActor = useCallback(
+    (actorId: string, isBotTurn: boolean) => {
+      clearSpinTimers();
+      setIsSpinning(true);
+      setLastPrize(null);
+
+      const sliceAngle = 360 / WHEEL_SLICES.length; // 45 deg
+      const winnerIdx = Math.floor(Math.random() * WHEEL_SLICES.length);
+      const chosen = WHEEL_SLICES[winnerIdx];
+
+      const sliceCenterAngle = winnerIdx * sliceAngle + sliceAngle / 2;
+      const desiredMod = (360 - sliceCenterAngle) % 360;
+      const currentMod = rotation % 360;
+      const deltaMod = (desiredMod - currentMod + 360) % 360;
+      const targetRotation = rotation + 360 * 5 + deltaMod;
+
+      setRotation(targetRotation);
+
+      const spinnerName =
+        activePlayers.find((p) => isSameUserId(p.id, actorId))?.name ||
+        (isBotTurn ? 'Smart AI Bot' : 'Player');
+      const startMoveId = `spin_start_${actorId}_${Date.now()}`;
+      const syncMeta = isBotTurn
+        ? { bypassTurnGuard: true, actorIdOverride: actorId }
+        : undefined;
+
+      if (isMultiplayer && onSyncSpin && currentRoom) {
+        lastAppliedMoveIdRef.current = startMoveId;
+        const startState: SpinSyncedState = {
+          rotation: targetRotation,
+          spinAngle: targetRotation,
+          targetAngle: targetRotation,
+          isSpinning: true,
+          spinResult: { label: chosen.label, points: chosen.points, color: chosen.color },
+          lastWinnerId: actorId,
+          lastWinnerName: spinnerName,
+          scores: roomScoresRef.current,
+          spinsUsedByPlayer: roomSpinsUsedRef.current,
+          round: roundNumRef.current,
+          currentTurn: currentTurnId,
+          moveId: startMoveId,
+        };
+        onSyncSpin(startState, currentTurnId, 'playing', syncMeta);
+      }
+
+      const tickDelays = [120, 260, 420, 620, 860, 1150, 1500, 1920, 2400, 2900];
+      tickDelays.forEach((d) => {
+        const tid = window.setTimeout(() => soundFx.playTick(), d);
+        spinTimersRef.current.push(tid);
+      });
+
+      const finishId = window.setTimeout(async () => {
+        setIsSpinning(false);
+        setLastPrize(chosen);
+        setLastWinnerName(spinnerName);
+        soundFx.playWin();
+
+        if (isMultiplayer && onSyncSpin && currentRoom) {
+          const latestUsed = roomSpinsUsedRef.current;
+          const latestScores = roomScoresRef.current;
+          const latestRound = roundNumRef.current;
+          const nextUsedMap: Record<string, number> = {
+            ...latestUsed,
+            [actorId]: (latestUsed[actorId] || 0) + 1,
+          };
+          const nextScoresMap: Record<string, number> = {
+            ...latestScores,
+            [actorId]: (latestScores[actorId] || 0) + chosen.points,
+          };
+          setRoomSpinsUsed(nextUsedMap);
+          setRoomScores(nextScoresMap);
+          const nextRound = latestRound + 1;
+          setRoundNum(nextRound);
+
+          const seatIdx = activePlayers.findIndex((p) => isSameUserId(p.id, actorId));
+          const nextPlayer =
+            activePlayers.length > 0
+              ? activePlayers[(seatIdx >= 0 ? seatIdx + 1 : 0) % activePlayers.length]
+              : null;
+          const nextTurnId = nextPlayer?.id || actorId;
+          const finishMoveId = `spin_end_${actorId}_${Date.now()}`;
+          lastAppliedMoveIdRef.current = finishMoveId;
+
+          onSyncSpin(
+            {
+              rotation: targetRotation,
+              spinAngle: targetRotation,
+              targetAngle: targetRotation,
+              isSpinning: false,
+              spinResult: { label: chosen.label, points: chosen.points, color: chosen.color },
+              lastWinnerId: actorId,
+              lastWinnerName: spinnerName,
+              scores: nextScoresMap,
+              spinsUsedByPlayer: nextUsedMap,
+              round: nextRound,
+              currentTurn: nextTurnId,
+              moveId: finishMoveId,
+            },
+            nextTurnId,
+            'playing',
+            syncMeta
+          );
+        } else if (!isBotTurn) {
+          const nextUsed = spinsUsedRef.current + 1;
+          setSpinsUsed(nextUsed);
+          if (typeof window !== 'undefined') {
+            localStorage.setItem(storageKey, String(nextUsed));
+          }
+        }
+
+        if (!isBotTurn) {
+          await onSpinReward(chosen.points, chosen.label);
+        }
+      }, 3600);
+      spinTimersRef.current.push(finishId);
+    },
+    [
+      activePlayers,
+      clearSpinTimers,
+      currentRoom,
+      currentTurnId,
+      isMultiplayer,
+      onSpinReward,
+      onSyncSpin,
+      rotation,
+      storageKey,
+    ]
+  );
+
+  // Automated Smart AI Bot spin in Random Play `isBotMatch` rooms
+  useEffect(() => {
+    if (!isMultiplayer || !currentRoom?.isBotMatch || currentRoom.status === 'finished' || isSpinning) {
+      return;
+    }
+    const p1Id = currentRoom.hostId || activePlayers[0]?.id || currentRoom.player1Id || '';
+    const p2Id = currentRoom.guestId || activePlayers[1]?.id || currentRoom.player2Id || '';
+    if (!p1Id || !isSameUserId(p1Id, myId) || !p2Id.startsWith('bot_demo_')) {
+      return;
+    }
+    if (!isSameUserId(currentTurnId, p2Id)) {
+      return;
+    }
+    if ((roomSpinsUsed[p2Id] || 0) >= MAX_DAILY_SPINS) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      executeSpinForActor(p2Id, true);
+    }, 1400);
+    return () => window.clearTimeout(timer);
+  }, [
+    activePlayers,
+    currentRoom,
+    currentTurnId,
+    executeSpinForActor,
+    isMultiplayer,
+    isSpinning,
+    myId,
+    roomSpinsUsed,
+  ]);
+
   const myUsedCount = isMultiplayer ? roomSpinsUsed[myId] || 0 : spinsUsed;
   const spinsRemaining = Math.max(0, MAX_DAILY_SPINS - myUsedCount);
 
@@ -206,116 +367,7 @@ export const SpinWheelGame: React.FC<SpinWheelGameProps> = ({
       soundFx.playError();
       return;
     }
-
-    clearSpinTimers();
-    setIsSpinning(true);
-    setLastPrize(null);
-
-    const sliceAngle = 360 / WHEEL_SLICES.length; // 45 deg
-    const winnerIdx = Math.floor(Math.random() * WHEEL_SLICES.length);
-    const chosen = WHEEL_SLICES[winnerIdx];
-
-    // Align slice center under top pointer (0 deg / 12 o'clock)
-    const sliceCenterAngle = winnerIdx * sliceAngle + sliceAngle / 2;
-    const desiredMod = (360 - sliceCenterAngle) % 360;
-    const currentMod = rotation % 360;
-    const deltaMod = (desiredMod - currentMod + 360) % 360;
-    const targetRotation = rotation + 360 * 5 + deltaMod;
-
-    setRotation(targetRotation);
-
-    const spinnerName =
-      activePlayers.find((p) => isSameUserId(p.id, myId))?.name || 'Player';
-    const startMoveId = `spin_start_${myId}_${Date.now()}`;
-
-    if (isMultiplayer && onSyncSpin && currentRoom) {
-      lastAppliedMoveIdRef.current = startMoveId;
-      const startState: SpinSyncedState = {
-        rotation: targetRotation,
-        spinAngle: targetRotation,
-        targetAngle: targetRotation,
-        isSpinning: true,
-        spinResult: { label: chosen.label, points: chosen.points, color: chosen.color },
-        lastWinnerId: myId,
-        lastWinnerName: spinnerName,
-        scores: roomScores,
-        spinsUsedByPlayer: roomSpinsUsed,
-        round: roundNum,
-        currentTurn: currentTurnId,
-        moveId: startMoveId,
-      };
-      // Hold turn on current spinner while wheel animates so both clients see live spin simultaneously
-      onSyncSpin(startState, currentTurnId, 'playing');
-    }
-
-    // Synthesized tick sounds during spin deceleration
-    const tickDelays = [120, 260, 420, 620, 860, 1150, 1500, 1920, 2400, 2900];
-    tickDelays.forEach((d) => {
-      const tid = window.setTimeout(() => soundFx.playTick(), d);
-      spinTimersRef.current.push(tid);
-    });
-
-    const finishId = window.setTimeout(async () => {
-      setIsSpinning(false);
-      setLastPrize(chosen);
-      setLastWinnerName(spinnerName);
-      soundFx.playWin();
-
-      if (isMultiplayer && onSyncSpin && currentRoom) {
-        const latestUsed = roomSpinsUsedRef.current;
-        const latestScores = roomScoresRef.current;
-        const latestRound = roundNumRef.current;
-        const nextUsedMap: Record<string, number> = {
-          ...latestUsed,
-          [myId]: (latestUsed[myId] || 0) + 1,
-        };
-        const nextScoresMap: Record<string, number> = {
-          ...latestScores,
-          [myId]: (latestScores[myId] || 0) + chosen.points,
-        };
-        setRoomSpinsUsed(nextUsedMap);
-        setRoomScores(nextScoresMap);
-        const nextRound = latestRound + 1;
-        setRoundNum(nextRound);
-
-        const seatIdx = activePlayers.findIndex((p) => isSameUserId(p.id, myId));
-        const nextPlayer =
-          activePlayers.length > 0
-            ? activePlayers[(seatIdx >= 0 ? seatIdx + 1 : 0) % activePlayers.length]
-            : null;
-        const nextTurnId = nextPlayer?.id || myId;
-        const finishMoveId = `spin_end_${myId}_${Date.now()}`;
-        lastAppliedMoveIdRef.current = finishMoveId;
-
-        onSyncSpin(
-          {
-            rotation: targetRotation,
-            spinAngle: targetRotation,
-            targetAngle: targetRotation,
-            isSpinning: false,
-            spinResult: { label: chosen.label, points: chosen.points, color: chosen.color },
-            lastWinnerId: myId,
-            lastWinnerName: spinnerName,
-            scores: nextScoresMap,
-            spinsUsedByPlayer: nextUsedMap,
-            round: nextRound,
-            currentTurn: nextTurnId,
-            moveId: finishMoveId,
-          },
-          nextTurnId,
-          'playing'
-        );
-      } else {
-        const nextUsed = spinsUsedRef.current + 1;
-        setSpinsUsed(nextUsed);
-        if (typeof window !== 'undefined') {
-          localStorage.setItem(storageKey, String(nextUsed));
-        }
-      }
-
-      await onSpinReward(chosen.points, chosen.label);
-    }, 3600);
-    spinTimersRef.current.push(finishId);
+    executeSpinForActor(myId, false);
   };
 
   const polarToCartesian = (cx: number, cy: number, r: number, deg: number) => {

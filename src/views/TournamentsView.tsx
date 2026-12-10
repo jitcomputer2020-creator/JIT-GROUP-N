@@ -97,14 +97,7 @@ export const TournamentsView: React.FC<TournamentsViewProps> = ({ onNavigate }) 
     } catch {
       // ignore parse failure
     }
-    setRegistrations({
-      tour_001: {
-        tournamentId: 'tour_001',
-        slotId: 'slot_ludo_2',
-        slotLabel: 'Today · 8:30 PM IST',
-        registeredAtIso: new Date().toISOString(),
-      },
-    });
+    setRegistrations({});
   }, [currentUser?.id]);
 
   // Pre-select first open slot for every tournament

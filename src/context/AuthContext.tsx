@@ -1110,88 +1110,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           ? `Welcome back, ${finalUser.fullName}! Existing profile recognized without data loss. 180-day retention timer refreshed.`
           : `Welcome to JIT GROUP, ${finalUser.fullName}! Account created with 100 Welcome Points.`,
       };
-    } catch (cloudErr) {
-      console.warn('Firestore register fallback notice:', cloudErr);
-    }
-
-    // Fallback path if Firestore is unreachable offline
-    if (seedCandidate && !isProfileExpired(seedCandidate)) {
-      const recognizedUser: UserProfile = {
-        ...seedCandidate,
-        fullName: fullName.trim() || seedCandidate.fullName,
-        address: address.trim() || seedCandidate.address,
-        lastLoginAt: nowIso,
-        lastLogin: nowIso,
-        stats: {
-          ...seedCandidate.stats,
-          rewardPoints: Math.max(seedCandidate.stats?.rewardPoints ?? 100, 100),
-          streakDays: Math.max(seedCandidate.stats?.streakDays ?? 1, 1),
-        },
-      };
-
-      setCurrentUser(recognizedUser);
-      setRegisteredProfiles((prev) =>
-        prev.map((p) => (p.id === recognizedUser.id ? recognizedUser : p))
-      );
-
-      if (typeof window !== 'undefined') {
-        localStorage.removeItem(LS_LOGGED_OUT);
-        localStorage.setItem(LS_CURRENT_USER, JSON.stringify(recognizedUser));
-      }
-
-      await persistProfileRemotely(recognizedUser);
-
+    } catch (cloudErr: any) {
+      console.error('Firestore register error:', cloudErr);
       return {
-        success: true,
-        user: recognizedUser,
-        isExisting: true,
-        message: `Welcome back, ${recognizedUser.fullName}! Existing profile recognized without data loss. 180-day retention timer refreshed.`,
+        success: false,
+        error:
+          cloudErr?.message ||
+          'Live Firebase connection required to register or sync your account. Please check your internet connection and try again.',
       };
     }
-
-    const newId = `usr_jit_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-
-    const newProfile: UserProfile = {
-      id: newId,
-      contactNumber: contactNumber.trim(),
-      fullName: fullName.trim(),
-      address: address.trim(),
-      bio: 'Proud member of JIT GROUP campus community.',
-      avatarUrl: '/assets/aistudio/image_e64e54f2.png',
-      joinedAt: nowIso,
-      lastLoginAt: nowIso,
-      lastLogin: nowIso,
-      isContactNumberPublic: false,
-      isAddressPublic: false,
-      stats: {
-        friendsCount: 0,
-        followersCount: 0,
-        followingCount: 0,
-        postsCount: 0,
-        reelsCount: 0,
-        gamesPlayed: 0,
-        gamesWon: 0,
-        rewardPoints: 100, // 100 Welcome Points
-        streakDays: 1,
-      },
-    };
-
-    setRegisteredProfiles((prev) => [newProfile, ...prev.filter((p) => !isProfileExpired(p))]);
-    setCurrentUser(newProfile);
-
-    if (typeof window !== 'undefined') {
-      localStorage.removeItem(LS_LOGGED_OUT);
-      localStorage.setItem(LS_CURRENT_USER, JSON.stringify(newProfile));
-    }
-
-    await persistProfileRemotely(newProfile);
-
-    return {
-      success: true,
-      user: newProfile,
-      isExisting: false,
-      message: `Welcome to JIT GROUP, ${newProfile.fullName}! Account created with 100 Welcome Points.`,
-    };
   };
 
   const logout = () => {
@@ -1421,6 +1348,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       );
 
       if (!cloudRes.allowed) {
+        if (cloudRes.offlineError) {
+          return {
+            success: false,
+            pointsAdded: 0,
+            newTotal: currentPoints,
+            error:
+              cloudRes.error ||
+              'Live Firebase connection required to claim daily rewards. Please retry.',
+          };
+        }
         writeLocalDailyClaimAt(activeUser.id, cloudRes.lastDailyClaimAt);
         const syncedUser: UserProfile = {
           ...activeUser,
@@ -1650,7 +1587,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
         persistProfileRemotely(reconciled).catch(() => {});
       })
-      .catch(() => {});
+      .catch(() => {
+        // Revert optimistic point deduction if live Firestore transaction failed
+        setCurrentUser((prev) => (prev?.id === activeSnapshot.id ? activeSnapshot : prev));
+        setRegisteredProfiles((prev) =>
+          prev.map((p) => (p.id === activeSnapshot.id ? activeSnapshot : p))
+        );
+        if (typeof window !== 'undefined') {
+          localStorage.setItem(LS_CURRENT_USER, JSON.stringify(activeSnapshot));
+        }
+      });
 
     return { success: true, newTotal };
   };

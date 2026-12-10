@@ -29,6 +29,7 @@ interface WalletViewProps {
 export const WalletView: React.FC<WalletViewProps> = ({ onNavigate }) => {
   const { currentUser, claimDailyReward } = useAuth();
   const [claimStatus, setClaimStatus] = useState<string | null>(null);
+  const [claimError, setClaimError] = useState<string | null>(null);
   const [isClaiming, setIsClaiming] = useState(false);
   const [remainingMs, setRemainingMs] = useState<number>(() =>
     getDailyClaimRemainingMs(currentUser)
@@ -112,6 +113,7 @@ export const WalletView: React.FC<WalletViewProps> = ({ onNavigate }) => {
   const handleClaimDaily = async () => {
     if (isClaiming || remainingMs > 0 || !currentUser) return;
     setIsClaiming(true);
+    setClaimError(null);
     try {
       const res = await claimDailyReward();
       if (res.success) {
@@ -121,6 +123,9 @@ export const WalletView: React.FC<WalletViewProps> = ({ onNavigate }) => {
         setTimeout(() => setClaimStatus(null), 3500);
       } else if (res.remainingMs && res.remainingMs > 0) {
         setRemainingMs(res.remainingMs);
+      } else if (res.error) {
+        setClaimError(res.error);
+        setTimeout(() => setClaimError(null), 5000);
       }
     } finally {
       setIsClaiming(false);
@@ -196,6 +201,16 @@ export const WalletView: React.FC<WalletViewProps> = ({ onNavigate }) => {
         <div className="p-4 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded-2xl flex items-center gap-2.5 text-xs text-emerald-800 dark:text-emerald-300">
           <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
           <span>{claimStatus}</span>
+        </div>
+      )}
+
+      {claimError && (
+        <div
+          role="alert"
+          className="p-4 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800 rounded-2xl flex items-center gap-2.5 text-xs font-medium text-red-700 dark:text-red-300"
+        >
+          <Clock className="w-4 h-4 text-red-600 shrink-0" />
+          <span>{claimError}</span>
         </div>
       )}
 
