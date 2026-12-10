@@ -912,24 +912,48 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
         );
 
         const maxHumanAttackers = diff === 'easy' ? 1 : 2;
-        const candidates: Array<{ botId: string; dist: number }> = [];
+        const candidates: Array<{ botId: string; humanKey: string; dist: number }> = [];
         for (const bot of allBots) {
           if (!bot.isAlive || bot.team !== 'north') continue;
           let minD = Infinity;
+          let closestKey = '';
           for (const h of activeHumans) {
             const d = Math.hypot(h.x - bot.x, h.y - bot.y);
             if (d <= BOT_DETECT_RADIUS && (!isTileBush(h.x, h.y) || d < 140) && d < minD) {
               minD = d;
+              closestKey = h.playerKey;
             }
           }
-          if (minD <= BOT_DETECT_RADIUS) {
-            candidates.push({ botId: bot.id, dist: minD });
+          if (minD <= BOT_DETECT_RADIUS && closestKey) {
+            candidates.push({ botId: bot.id, humanKey: closestKey, dist: minD });
           }
         }
         candidates.sort((a, b) => a.dist - b.dist);
-        const allowedAttackerIds = new Set(
-          candidates.slice(0, maxHumanAttackers).map((c) => c.botId)
-        );
+        const botTargetOverrides = new Map<string, string>();
+        const targetedHumanCounts = new Map<string, number>();
+        for (const cand of candidates) {
+          if (botTargetOverrides.size >= maxHumanAttackers) break;
+          // Prefer humans that aren't already targeted by another attacking bot when multiple humans are alive
+          let pickedHuman = cand.humanKey;
+          if (activeHumans.length > 1 && (targetedHumanCounts.get(pickedHuman) || 0) >= 1) {
+            const altHuman = activeHumans
+              .filter((h) => (targetedHumanCounts.get(h.playerKey) || 0) === 0)
+              .sort((a, b) => {
+                const bot = botsByKey.current[cand.botId];
+                if (!bot) return 0;
+                return Math.hypot(a.x - bot.x, a.y - bot.y) - Math.hypot(b.x - bot.x, b.y - bot.y);
+              })[0];
+            if (altHuman) {
+              const bot = botsByKey.current[cand.botId];
+              const altDist = bot ? Math.hypot(altHuman.x - bot.x, altHuman.y - bot.y) : Infinity;
+              if (altDist <= BOT_DETECT_RADIUS * 1.15) {
+                pickedHuman = altHuman.playerKey;
+              }
+            }
+          }
+          botTargetOverrides.set(cand.botId, pickedHuman);
+          targetedHumanCounts.set(pickedHuman, (targetedHumanCounts.get(pickedHuman) || 0) + 1);
+        }
 
         const spawnedBotShots: TankSyncedShot[] = [];
         for (const bot of allBots) {
@@ -941,8 +965,14 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
 
           const targets: Array<{ x: number; y: number }> = [];
           if (bot.team === 'north') {
-            if (allowedAttackerIds.has(bot.id)) {
+            const assignedHumanKey = botTargetOverrides.get(bot.id);
+            if (assignedHumanKey) {
+              const preferred = activeHumans.find((h) => h.playerKey === assignedHumanKey);
+              if (preferred) {
+                targets.push({ x: preferred.x, y: preferred.y });
+              }
               for (const h of activeHumans) {
+                if (h.playerKey === assignedHumanKey) continue;
                 const d = Math.hypot(h.x - bot.x, h.y - bot.y);
                 if (d <= BOT_DETECT_RADIUS && (!isTileBush(h.x, h.y) || d < 140)) {
                   targets.push({ x: h.x, y: h.y });

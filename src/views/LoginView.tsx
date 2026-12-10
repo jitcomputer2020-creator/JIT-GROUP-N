@@ -33,11 +33,6 @@ export const LoginView: React.FC<LoginViewProps> = ({ onNavigate }) => {
     [registeredProfiles]
   );
 
-  const demoProfiles = useMemo(
-    () => registeredProfiles.filter((p) => BUILT_IN_DEMO_PROFILE_IDS.has(p.id)).slice(0, 3),
-    [registeredProfiles]
-  );
-
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
@@ -212,50 +207,6 @@ export const LoginView: React.FC<LoginViewProps> = ({ onNavigate }) => {
                       <span className="hidden sm:inline">Remove</span>
                     </button>
                   </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {/* Built-In Demo Profiles (Protected) */}
-          {demoProfiles.length > 0 && (
-            <div className="pt-4 border-t border-slate-100 dark:border-slate-800">
-              <div className="flex items-center justify-between mb-2.5">
-                <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700 dark:text-slate-300">
-                  <Users className="w-4 h-4 text-emerald-500" />
-                  <span>Or Sign In As Demo Profile:</span>
-                </div>
-                <span className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/40 text-emerald-600 dark:text-emerald-400">
-                  Built-In
-                </span>
-              </div>
-              <div className="space-y-2">
-                {demoProfiles.map((p) => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    onClick={() => handleQuickSelect(p.id)}
-                    className="w-full flex items-center justify-between p-2.5 rounded-2xl bg-slate-50 dark:bg-slate-800/60 hover:bg-blue-50 dark:hover:bg-blue-900/20 border border-slate-200 dark:border-slate-700/80 transition-colors text-left group"
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <img
-                        src={p.avatarUrl || APP_CONFIG.logoUrl}
-                        alt={p.fullName}
-                        className="w-8 h-8 rounded-full object-cover border border-slate-200 dark:border-slate-700 shrink-0"
-                      />
-                      <div className="min-w-0">
-                        <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
-                          {p.fullName}
-                        </p>
-                        <p className="text-[10px] text-slate-500 font-mono">
-                          {p.contactNumber}
-                        </p>
-                      </div>
-                    </div>
-                    <span className="text-xs font-semibold text-blue-600 dark:text-blue-400 group-hover:translate-x-0.5 transition-transform">
-                      Select →
-                    </span>
-                  </button>
                 ))}
               </div>
             </div>

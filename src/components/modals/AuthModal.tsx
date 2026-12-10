@@ -165,42 +165,47 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, onClose, defaultTa
                 <ArrowRight className="w-4 h-4" />
               </button>
 
-              {/* Fast Demo Accounts */}
-              <div className="pt-3 border-t border-slate-100 dark:border-slate-800">
-                <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-2">
-                  Quick Switch Demo Accounts:
-                </p>
-                <div className="space-y-1.5 max-h-36 overflow-y-auto pr-1">
-                  {registeredProfiles.slice(0, 3).map((p) => (
-                    <button
-                      key={p.id}
-                      type="button"
-                      onClick={() => {
-                        switchUser(p.id);
-                        onClose();
-                      }}
-                      className="w-full flex items-center justify-between p-2 text-left rounded-lg bg-slate-50 dark:bg-slate-800 hover:bg-blue-50 dark:hover:bg-blue-900/20 border border-slate-200 dark:border-slate-700 transition-colors"
-                    >
-                      <div className="flex items-center gap-2">
-                        <img
-                          src={p.avatarUrl || APP_CONFIG.logoUrl}
-                          alt={p.fullName}
-                          className="w-6 h-6 rounded-full object-cover border border-slate-200"
-                        />
-                        <div>
-                          <p className="text-xs font-medium text-slate-900 dark:text-white truncate max-w-[170px]">
-                            {p.fullName}
-                          </p>
-                          <p className="text-[10px] text-slate-500 font-mono">
-                            {p.contactNumber}
-                          </p>
-                        </div>
-                      </div>
-                      <span className="text-[10px] font-medium text-blue-600 dark:text-blue-400">Select</span>
-                    </button>
-                  ))}
+              {/* Saved Profiles */}
+              {registeredProfiles.filter((p) => p?.id && !p.id.startsWith('usr_jit_00') && p.id !== 'usr_jit_primary_001').length > 0 && (
+                <div className="pt-3 border-t border-slate-100 dark:border-slate-800">
+                  <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-2">
+                    Saved Profiles:
+                  </p>
+                  <div className="space-y-1.5 max-h-36 overflow-y-auto pr-1">
+                    {registeredProfiles
+                      .filter((p) => p?.id && !p.id.startsWith('usr_jit_00') && p.id !== 'usr_jit_primary_001')
+                      .slice(0, 3)
+                      .map((p) => (
+                        <button
+                          key={p.id}
+                          type="button"
+                          onClick={() => {
+                            switchUser(p.id);
+                            onClose();
+                          }}
+                          className="w-full flex items-center justify-between p-2 text-left rounded-lg bg-slate-50 dark:bg-slate-800 hover:bg-blue-50 dark:hover:bg-blue-900/20 border border-slate-200 dark:border-slate-700 transition-colors"
+                        >
+                          <div className="flex items-center gap-2">
+                            <img
+                              src={p.avatarUrl || APP_CONFIG.logoUrl}
+                              alt={p.fullName}
+                              className="w-6 h-6 rounded-full object-cover border border-slate-200"
+                            />
+                            <div>
+                              <p className="text-xs font-medium text-slate-900 dark:text-white truncate max-w-[170px]">
+                                {p.fullName}
+                              </p>
+                              <p className="text-[10px] text-slate-500 font-mono">
+                                {p.contactNumber}
+                              </p>
+                            </div>
+                          </div>
+                          <span className="text-[10px] font-medium text-blue-600 dark:text-blue-400">Select</span>
+                        </button>
+                      ))}
+                  </div>
                 </div>
-              </div>
+              )}
             </form>
           ) : (
             <form onSubmit={handleRegister} className="space-y-3.5">

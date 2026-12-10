@@ -4,10 +4,10 @@
  */
 
 import React, { useState, useEffect } from 'react';
-import { useAuth } from '../context/AuthContext';
+import { useAuth, BUILT_IN_DEMO_PROFILE_IDS } from '../context/AuthContext';
 import { useSocial } from '../context/SocialContext';
 import { NavTab, UserProfile } from '../types';
-import { INITIAL_ACHIEVEMENTS, INITIAL_USER, INITIAL_FRIENDS } from '../services/mockData';
+import { INITIAL_ACHIEVEMENTS } from '../services/mockData';
 import { APP_CONFIG } from '../constants/branding';
 import { getCloudProfileById, deriveUsername, isVideoContentExpired, getFirestoreUserFriendsCount } from '../lib/firebase';
 import { isValidImageUrl, isValidVideoUrl } from '../lib/mediaValidation';
@@ -82,8 +82,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onNavigate }) => {
   const [loadingOtherUser, setLoadingOtherUser] = useState(false);
 
   const localOtherMatch = isViewingOther
-    ? [...registeredProfiles, INITIAL_USER, ...INITIAL_FRIENDS].find(
-        (u) => u.id === viewingUserId
+    ? registeredProfiles.find(
+        (u) => u.id === viewingUserId && !BUILT_IN_DEMO_PROFILE_IDS.has(u.id)
       ) || null
     : null;
 

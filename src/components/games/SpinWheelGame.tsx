@@ -8,9 +8,9 @@
  */
 
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { Sparkles, RotateCw, Trophy, Users } from 'lucide-react';
+import { Sparkles, RotateCw, RotateCcw, Trophy, Users, Timer } from 'lucide-react';
 import { soundFx } from '../../utils/soundFx';
-import { isSameUserId } from '../../lib/firebase';
+import { isSameUserId, isBotPlayerId } from '../../lib/firebase';
 import { GameMode, MultiplayerRoom, SpinSyncedState } from '../../types/multiplayer';
 
 interface WheelSlice {
@@ -40,6 +40,7 @@ interface SpinWheelGameProps {
   currentRoom?: MultiplayerRoom | null;
   activePlayerId?: string;
   firebaseAuthUid?: string | null;
+  turnSecondsLeft?: number | null;
   isWaitingSpectator?: boolean;
   syncedState?: SpinSyncedState | null;
   onSyncSpin?: (
@@ -59,9 +60,11 @@ export const SpinWheelGame: React.FC<SpinWheelGameProps> = ({
   currentRoom,
   activePlayerId,
   firebaseAuthUid,
+  turnSecondsLeft = null,
   isWaitingSpectator = false,
   syncedState,
   onSyncSpin,
+  onRequestRematch,
   onSpinReward,
 }) => {
   const todayKey = new Date().toISOString().slice(0, 10);
@@ -82,6 +85,7 @@ export const SpinWheelGame: React.FC<SpinWheelGameProps> = ({
   const [lastWinnerName, setLastWinnerName] = useState<string | null>(null);
 
   const lastAppliedMoveIdRef = useRef<string | null>(null);
+  const botSpinLockRef = useRef<string | null>(null);
   const spinTimersRef = useRef<number[]>([]);
   const roomScoresRef = useRef(roomScores);
   roomScoresRef.current = roomScores;
@@ -133,6 +137,7 @@ export const SpinWheelGame: React.FC<SpinWheelGameProps> = ({
   useEffect(() => {
     clearSpinTimers();
     lastAppliedMoveIdRef.current = null;
+    botSpinLockRef.current = null;
     setRotation(0);
     setIsSpinning(false);
     setLastPrize(null);
@@ -327,14 +332,18 @@ export const SpinWheelGame: React.FC<SpinWheelGameProps> = ({
     ]
   );
 
-  // Automated Smart AI Bot spin in Random Play `isBotMatch` rooms
+  // Automated 1.2-second Smart AI Bot spin in Bot Match rooms (`seats[turnIndex].isBot`)
   useEffect(() => {
-    if (!isMultiplayer || !currentRoom?.isBotMatch || currentRoom.status === 'finished' || isSpinning) {
+    if (!isMultiplayer || !currentRoom || currentRoom.status === 'finished' || isSpinning) {
       return;
     }
     const p1Id = currentRoom.hostId || activePlayers[0]?.id || currentRoom.player1Id || '';
     const p2Id = currentRoom.guestId || activePlayers[1]?.id || currentRoom.player2Id || '';
-    if (!p1Id || !isSameUserId(p1Id, myId) || !p2Id.startsWith('bot_demo_')) {
+    const isBotOpponent = Boolean(
+      currentRoom.seats?.some((s) => isSameUserId(s.uid, p2Id) && s.isBot) ||
+        isBotPlayerId(p2Id)
+    );
+    if ((!currentRoom.isBotMatch && !isBotOpponent) || !p1Id || !isSameUserId(p1Id, myId) || !isBotOpponent) {
       return;
     }
     if (!isSameUserId(currentTurnId, p2Id)) {
@@ -343,9 +352,15 @@ export const SpinWheelGame: React.FC<SpinWheelGameProps> = ({
     if ((roomSpinsUsed[p2Id] || 0) >= MAX_DAILY_SPINS) {
       return;
     }
+    const spinLockKey = `${currentRoom.roomCode}:${roundNum}:${currentTurnId}:${roomSpinsUsed[p2Id] || 0}`;
+    if (botSpinLockRef.current === spinLockKey) {
+      return;
+    }
     const timer = window.setTimeout(() => {
+      if (botSpinLockRef.current === spinLockKey) return;
+      botSpinLockRef.current = spinLockKey;
       executeSpinForActor(p2Id, true);
-    }, 1400);
+    }, 1200);
     return () => window.clearTimeout(timer);
   }, [
     activePlayers,
@@ -356,6 +371,7 @@ export const SpinWheelGame: React.FC<SpinWheelGameProps> = ({
     isSpinning,
     myId,
     roomSpinsUsed,
+    roundNum,
   ]);
 
   const myUsedCount = isMultiplayer ? roomSpinsUsed[myId] || 0 : spinsUsed;
@@ -390,7 +406,7 @@ export const SpinWheelGame: React.FC<SpinWheelGameProps> = ({
 
   return (
     <div className="max-w-md mx-auto flex flex-col items-center space-y-5">
-      <div className="w-full flex items-center justify-between px-2 text-xs font-bold gap-2">
+      <div className="w-full flex flex-wrap items-center justify-between px-2 text-xs font-bold gap-2">
         <span className="text-slate-600 dark:text-slate-300">
           {isMultiplayer ? `Spins Used: ` : `Daily Spins Left: `}
           <span className="font-mono text-rose-600 dark:text-rose-400">
@@ -399,19 +415,37 @@ export const SpinWheelGame: React.FC<SpinWheelGameProps> = ({
         </span>
         {isMultiplayer && (
           <span
-            className={`px-2.5 py-1 rounded-xl text-[11px] font-extrabold flex items-center gap-1 ${
+            className={`px-2.5 py-1 rounded-xl text-[11px] font-extrabold inline-flex items-center gap-1.5 ${
               isAuthorizedSpinner
                 ? 'bg-emerald-500 text-white shadow-sm'
                 : 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-300/60 dark:border-amber-800'
             }`}
           >
             <Users className="w-3.5 h-3.5" />
-            {isAuthorizedSpinner ? 'Your Turn' : `${turnPlayerName}'s Turn`}
+            <span>{isAuthorizedSpinner ? 'Your Turn' : `${turnPlayerName}'s Turn`}</span>
+            {typeof turnSecondsLeft === 'number' && (
+              <span className="inline-flex items-center gap-0.5 font-mono px-1.5 py-0.5 rounded bg-black/15 text-[10px]">
+                <Timer className="w-2.5 h-2.5" />
+                {turnSecondsLeft}s
+              </span>
+            )}
           </span>
         )}
-        <span className="font-mono text-amber-600 dark:text-amber-400 tabular-nums">
-          Balance: {currentPoints} Pts
-        </span>
+        <div className="flex items-center gap-2">
+          <span className="font-mono text-amber-600 dark:text-amber-400 tabular-nums">
+            Balance: {currentPoints} Pts
+          </span>
+          {isMultiplayer && onRequestRematch && !isWaitingSpectator && (
+            <button
+              type="button"
+              onClick={onRequestRematch}
+              className="px-2.5 py-1 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:text-blue-600 flex items-center gap-1 text-[11px] font-semibold"
+            >
+              <RotateCcw className="w-3 h-3" />
+              <span>Reset</span>
+            </button>
+          )}
+        </div>
       </div>
 
       {isMultiplayer && activePlayers.length > 0 && (

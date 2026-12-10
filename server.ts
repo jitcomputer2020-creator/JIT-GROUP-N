@@ -44,7 +44,6 @@ import {
   fetchNodeAnnouncements,
   deleteNodeAnnouncement,
 } from './src/lib/firebaseNode.ts';
-import { INITIAL_USER, INITIAL_FRIENDS, INITIAL_POSTS } from './src/services/mockData.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -704,8 +703,7 @@ const INACTIVITY_EXPIRY_MS = 180 * 24 * 60 * 60 * 1000; // 180 consecutive days 
 
 function isProfileExpired(profile: any): boolean {
   if (!profile) return false;
-  // System / demo accounts are maintained for instant exploration
-  if (profile.id === 'usr_jit_primary_001' || profile.isSystemAccount) {
+  if (profile.isSystemAccount) {
     return false;
   }
   const lastActiveStr = profile.lastLoginAt || profile.lastLogin || profile.joinedAt;
@@ -764,11 +762,8 @@ setInterval(() => {
   }
 }, 30 * 60 * 1000);
 
-// Seed initial demo users into Firestore and test connection on boot
+// Test Firestore connection on boot (no fake demo account seeding)
 testFirestoreConnection().catch(() => {});
-Promise.all([INITIAL_USER, ...INITIAL_FRIENDS].map((u) => ensureCloudProfileSeeded(u))).catch((err) =>
-  console.warn('Initial Firestore seed notice:', err)
-);
 
 function upsertLocalMirror(profile: any) {
   if (!profile || !profile.contactNumber) return;
@@ -813,12 +808,13 @@ app.get('/api/users/search', async (req, res) => {
     }));
     const cloudProfiles = Array.isArray(cloudResult?.profiles) ? cloudResult.profiles : [];
     const localProfiles = readProfiles();
-    const merged = [...cloudProfiles, ...localProfiles, INITIAL_USER, ...INITIAL_FRIENDS];
+    const merged = [...cloudProfiles, ...localProfiles];
+    const demoIds = new Set(['usr_jit_primary_001', 'usr_jit_002', 'usr_jit_003', 'usr_jit_004']);
     const seen = new Set<string>();
     const results: any[] = [];
 
     for (const p of merged) {
-      if (!p || !p.id || p.status === 'deleted' || seen.has(p.id)) continue;
+      if (!p || !p.id || demoIds.has(p.id) || p.status === 'deleted' || seen.has(p.id)) continue;
       seen.add(p.id);
 
       const name = String(p.fullName || '');
@@ -885,103 +881,7 @@ interface PersistedChatsData {
 }
 
 function getDefaultChatsData(): PersistedChatsData {
-  const defaultConversations = [
-    {
-      id: 'conv_001',
-      type: 'direct',
-      name: 'Priya Mukherjee',
-      avatarUrl: INITIAL_FRIENDS[0]?.avatarUrl || '/assets/aistudio/image_e64e54f2.png',
-      participantIds: ['usr_jit_primary_001', 'usr_jit_002'],
-      lastMessage: {
-        text: 'Are we still on for the Ludo tournament practice at 7 PM?',
-        senderId: 'usr_jit_002',
-        createdAt: '10:45 AM',
-        isRead: false,
-      },
-      unreadCount: 1,
-      updatedAt: '10:45 AM',
-    },
-    {
-      id: 'conv_002',
-      type: 'direct',
-      name: 'Arjun Verma',
-      avatarUrl: INITIAL_FRIENDS[1]?.avatarUrl || '/assets/aistudio/image_e64e54f2.png',
-      participantIds: ['usr_jit_primary_001', 'usr_jit_003'],
-      lastMessage: {
-        text: 'Sent you the room code for Carrom: JIT-4491',
-        senderId: 'usr_jit_003',
-        createdAt: 'Yesterday',
-        isRead: true,
-      },
-      unreadCount: 0,
-      updatedAt: 'Yesterday',
-    },
-    {
-      id: 'conv_003',
-      type: 'group',
-      name: 'JIT Tech Club & Gamers',
-      avatarUrl: '/assets/aistudio/image_e64e54f2.png',
-      participantIds: ['usr_jit_primary_001', 'usr_jit_002', 'usr_jit_003', 'usr_jit_004'],
-      lastMessage: {
-        text: 'Ananya: Chess blitz registration closes tonight!',
-        senderId: 'usr_jit_004',
-        createdAt: '2 days ago',
-        isRead: true,
-      },
-      unreadCount: 0,
-      updatedAt: '2 days ago',
-    },
-  ];
-
-  const defaultMessages = [
-    {
-      id: 'msg_1',
-      conversationId: 'conv_001',
-      senderId: 'usr_jit_002',
-      senderName: 'Priya Mukherjee',
-      content: 'Hi! Have you checked out the new JIT GROUP gaming and calling features?',
-      createdAt: '10:30 AM',
-      status: 'read',
-    },
-    {
-      id: 'msg_2',
-      conversationId: 'conv_001',
-      senderId: 'usr_jit_primary_001',
-      senderName: 'Prof. Ramesh Sharma',
-      content: 'Yes! The WebRTC low-latency calling and real-time state synchronization work seamlessly.',
-      createdAt: '10:35 AM',
-      status: 'read',
-    },
-    {
-      id: 'msg_3',
-      conversationId: 'conv_001',
-      senderId: 'usr_jit_002',
-      senderName: 'Priya Mukherjee',
-      content: 'Are we still on for the Ludo tournament practice at 7 PM?',
-      createdAt: '10:45 AM',
-      status: 'delivered',
-    },
-    {
-      id: 'msg_4',
-      conversationId: 'conv_002',
-      senderId: 'usr_jit_003',
-      senderName: 'Arjun Verma',
-      content: 'Sent you the room code for Carrom: JIT-4491',
-      createdAt: 'Yesterday',
-      status: 'read',
-    },
-    {
-      id: 'msg_5',
-      conversationId: 'conv_003',
-      senderId: 'usr_jit_004',
-      senderName: 'Ananya Sen',
-      content: 'Chess blitz registration closes tonight! Join the tournament bracket before 9 PM.',
-      createdAt: '2 days ago',
-      status: 'read',
-    },
-  ];
-
-  return { conversations: defaultConversations, messages: defaultMessages };
+  return { conversations: [], messages: [] };
 }
 
 function readChatsData(): PersistedChatsData {
@@ -1017,13 +917,7 @@ function readPostsData(): any[] {
   } catch (err) {
     console.warn('Error reading posts.json:', err);
   }
-  const seeded = INITIAL_POSTS.map((p) => ({
-    ...p,
-    likedBy: p.isLiked ? ['usr_jit_primary_001', 'usr_jit_002', 'usr_jit_003'] : ['usr_jit_002', 'usr_jit_004'],
-    comments: [],
-  }));
-  writePostsData(seeded);
-  return seeded;
+  return [];
 }
 
 function writePostsData(posts: any[]) {

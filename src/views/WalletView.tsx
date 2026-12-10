@@ -57,48 +57,29 @@ export const WalletView: React.FC<WalletViewProps> = ({ onNavigate }) => {
   }, [currentUser?.id, currentUser?.lastDailyClaimAt]);
 
   const loadTransactions = useCallback((): WalletTransaction[] => {
-    const defaultSeeds: WalletTransaction[] = [
-      {
-        id: 'tx_001',
-        userId: currentUser?.id || 'usr_jit_primary_001',
-        amount: 50,
-        type: 'daily_reward',
-        description: 'Daily Streak Login Bonus (Day 7)',
-        createdAt: 'Today, 08:30 AM',
-      },
-      {
-        id: 'tx_002',
-        userId: currentUser?.id || 'usr_jit_primary_001',
-        amount: 250,
-        type: 'quiz_reward',
-        description: 'First Place Victory in JIT Tech Quiz Battle',
-        createdAt: 'Yesterday, 06:15 PM',
-      },
-      {
-        id: 'tx_003',
-        userId: currentUser?.id || 'usr_jit_primary_001',
-        amount: -50,
-        type: 'tournament_entry',
-        description: 'Entry Fee: JIT Grand Ludo Championship 2026',
-        createdAt: '2 days ago',
-      },
-      {
-        id: 'tx_004',
-        userId: currentUser?.id || 'usr_jit_primary_001',
-        amount: 100,
-        type: 'achievement',
-        description: 'Achievement Unlocked: "First Victory" in Gaming Hub',
-        createdAt: '3 days ago',
-      },
-    ];
+    const uid = currentUser?.id || '';
+    const defaultSeeds: WalletTransaction[] = uid
+      ? [
+          {
+            id: 'tx_001',
+            userId: uid,
+            amount: 100,
+            type: 'daily_reward',
+            description: 'JIT GROUP Welcome & Profile Bonus',
+            createdAt: 'On Registration',
+          },
+        ]
+      : [];
 
     if (typeof window === 'undefined') return defaultSeeds;
     try {
       const raw = localStorage.getItem(LS_WALLET_TX);
       const saved: WalletTransaction[] = raw ? JSON.parse(raw) : [];
       if (!Array.isArray(saved) || saved.length === 0) return defaultSeeds;
-      const seen = new Set(saved.map((t) => t.id));
-      return [...saved, ...defaultSeeds.filter((d) => !seen.has(d.id))];
+      const userSaved = uid ? saved.filter((t) => !t.userId || t.userId === uid) : saved;
+      if (userSaved.length === 0) return defaultSeeds;
+      const seen = new Set(userSaved.map((t) => t.id));
+      return [...userSaved, ...defaultSeeds.filter((d) => !seen.has(d.id))];
     } catch {
       return defaultSeeds;
     }

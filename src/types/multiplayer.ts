@@ -13,6 +13,14 @@ export interface RoomParticipantInfo {
   avatar?: string;
 }
 
+export interface RoomSeat {
+  seatIndex: number;
+  uid: string;
+  name: string;
+  isBot: boolean;
+  color?: string;
+}
+
 export interface RoomPlayer {
   id: string;
   authUid?: string;
@@ -20,6 +28,7 @@ export interface RoomPlayer {
   avatar: string;
   isHost: boolean;
   isReady: boolean;
+  isBot?: boolean;
   color?: string;
   score?: number;
   isMuted?: boolean;
@@ -282,6 +291,7 @@ export interface MultiplayerRoom {
   isBotMatch?: boolean;
   activeSeatLimit?: number;
   players: RoomPlayer[];
+  seats?: RoomSeat[];
   waitingPlayers?: RoomPlayer[];
   reactions?: RoomReaction[];
   mutedVoiceIds?: string[];
@@ -292,8 +302,13 @@ export interface MultiplayerRoom {
   tankMatch?: TankBattleSyncedState | null;
   currentTurn: string;
   currentTurnUserId?: string;
+  turnIndex?: number;
+  currentTurnIndex?: number;
+  turnStartedAt?: number;
+  turnTimestamp?: number;
   scores?: Record<string, number>;
   winnerId?: string | null;
+  winnerUid?: string | null;
   isDraw?: boolean;
   diceRoll?: number | null;
   lastMove?: RoomLastMove | null;

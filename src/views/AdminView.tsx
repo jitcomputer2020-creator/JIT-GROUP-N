@@ -150,7 +150,6 @@ function getDaysSince(iso?: string): number {
 }
 
 function getDaysRemaining(profile: UserProfile): number {
-  if (profile.id === 'usr_jit_primary_001') return INACTIVITY_DAYS_LIMIT;
   const days = getDaysSince(profile.lastLoginAt || profile.lastLogin || profile.joinedAt);
   return Math.max(0, INACTIVITY_DAYS_LIMIT - days);
 }

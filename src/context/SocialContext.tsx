@@ -18,15 +18,7 @@ import {
   InAppNotification,
   FriendRequest,
 } from '../types';
-import {
-  INITIAL_POSTS,
-  INITIAL_STORIES,
-  INITIAL_REELS,
-  INITIAL_FRIENDS,
-  INITIAL_USER,
-  INITIAL_NOTIFICATIONS,
-} from '../services/mockData';
-import { useAuth } from './AuthContext';
+import { useAuth, BUILT_IN_DEMO_PROFILE_IDS } from './AuthContext';
 import { APP_CONFIG } from '../constants/branding';
 import { purgeExpiredLocalMedia } from '../services/mediaStorage';
 import { detectExpressBackendAvailable, safeFetchJson } from '../utils/safeFetch';
@@ -142,10 +134,6 @@ const LS_POSTS = 'jit_posts_store_v2';
 const LS_STORIES = 'jit_stories_store_v2';
 const LS_REELS = 'jit_reels_store_v2';
 const LS_SAVED_POSTS = 'jit_saved_posts_v2';
-const LS_FRIENDS = 'jit_friends_store_v2';
-const LS_PENDING_OUT = 'jit_pending_outgoing_v2';
-const LS_PENDING_IN = 'jit_pending_incoming_v2';
-const LS_REMOVED_DEMO_FRIENDS = 'jit_removed_demo_friends_v1';
 
 function safeSetLocalStorage(key: string, value: unknown): void {
   if (typeof window === 'undefined') return;
@@ -211,79 +199,6 @@ function sanitizeReelsForCache(list: Reel[]): Reel[] {
     });
 }
 
-const SEED_COMMENTS: Record<string, Comment[]> = {
-  post_001: [
-    {
-      id: 'comm_001',
-      postId: 'post_001',
-      authorId: 'usr_jit_002',
-      authorName: 'Priya Mukherjee',
-      authorAvatar: 'https://images.unsplash.com/photo-1494790108377-be9c29b29330?auto=format&fit=crop&w=200&q=80',
-      content: 'Looking forward to the Chess Blitz championship, Professor!',
-      createdAt: '1 hour ago',
-      likesCount: 3,
-      replies: [
-        {
-          id: 'reply_001',
-          postId: 'post_001',
-          parentId: 'comm_001',
-          authorId: 'usr_jit_primary_001',
-          authorName: 'Prof. Ramesh Sharma',
-          authorAvatar: '/assets/aistudio/image_e64e54f2.png',
-          content: 'Make sure to bring your A-game, Priya! The trophies have arrived.',
-          createdAt: '45m ago',
-          likesCount: 2,
-        },
-      ],
-    },
-    {
-      id: 'comm_002',
-      postId: 'post_001',
-      authorId: 'usr_jit_003',
-      authorName: 'Arjun Verma',
-      authorAvatar: 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?auto=format&fit=crop&w=200&q=80',
-      content: 'Ludo room bracket is filled up. This is going to be epic!',
-      createdAt: '30m ago',
-      likesCount: 1,
-    },
-  ],
-  post_002: [
-    {
-      id: 'comm_003',
-      postId: 'post_002',
-      authorId: 'usr_jit_004',
-      authorName: 'Ananya Sen',
-      authorAvatar: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=200&q=80',
-      content: 'Joining the Snake & Ladder room right now!',
-      createdAt: '2 hours ago',
-      likesCount: 2,
-    },
-  ],
-};
-
-const SEED_POSTS: Post[] = INITIAL_POSTS.map((p) => ({
-  ...p,
-  likedBy: p.isLiked ? ['usr_jit_primary_001', 'usr_jit_002', 'usr_jit_003'] : ['usr_jit_002', 'usr_jit_004'],
-  comments: SEED_COMMENTS[p.id] || [],
-}));
-
-const SEED_REELS: Reel[] = INITIAL_REELS.map((r) => ({
-  ...r,
-  likedBy: r.isLiked ? ['usr_jit_primary_001', 'usr_jit_003'] : ['usr_jit_002'],
-  comments: [
-    {
-      id: `rc_${r.id}_1`,
-      postId: r.id,
-      authorId: 'usr_jit_004',
-      authorName: 'Ananya Sen',
-      authorAvatar: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=200&q=80',
-      content: 'Awesome gameplay highlight! 🔥',
-      createdAt: '1h ago',
-      likesCount: 4,
-    },
-  ],
-}));
-
 export const SocialProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { currentUser, registeredProfiles, syncLocalFriendsCount } = useAuth();
   const [viewingUserId, setViewingUserId] = useState<string | null>(null);
@@ -302,9 +217,7 @@ export const SocialProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [cloudAnnouncements, setCloudAnnouncements] = useState<GlobalAnnouncement[]>([]);
   const [serverAnnouncements, setServerAnnouncements] = useState<GlobalAnnouncement[]>([]);
 
-  const isPrimaryDemoUser = currentUser?.id === 'usr_jit_primary_001';
-
-  // 1. Posts state (filtered by 40-day expiry)
+  // 1. Posts state (filtered by 40-day expiry, excluding demo seeds)
   const [posts, setPosts] = useState<Post[]>(() => {
     if (typeof window !== 'undefined') {
       const saved = localStorage.getItem(LS_POSTS);
@@ -312,14 +225,16 @@ export const SocialProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         try {
           const parsed = JSON.parse(saved) as Post[];
           if (Array.isArray(parsed) && parsed.length > 0) {
-            return parsed.filter((p) => !isVideoContentExpired(p)).map(sanitizePostRecordMedia);
+            return parsed
+              .filter((p) => !BUILT_IN_DEMO_PROFILE_IDS.has(p.authorId) && !isVideoContentExpired(p))
+              .map(sanitizePostRecordMedia);
           }
         } catch (e) {
           console.error('Failed to parse cached posts', e);
         }
       }
     }
-    return SEED_POSTS;
+    return [];
   });
 
   // 2. Stories state
@@ -328,16 +243,19 @@ export const SocialProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const saved = localStorage.getItem(LS_STORIES);
       if (saved) {
         try {
-          return JSON.parse(saved);
+          const parsed = JSON.parse(saved) as Story[];
+          if (Array.isArray(parsed)) {
+            return parsed.filter((s) => !BUILT_IN_DEMO_PROFILE_IDS.has(s.authorId));
+          }
         } catch (e) {
           console.error('Failed to parse cached stories', e);
         }
       }
     }
-    return INITIAL_STORIES;
+    return [];
   });
 
-  // 3. Reels state (filtered by 40-day expiry)
+  // 3. Reels state (filtered by 40-day expiry, excluding demo seeds)
   const [reels, setReels] = useState<Reel[]>(() => {
     if (typeof window !== 'undefined') {
       const saved = localStorage.getItem(LS_REELS);
@@ -346,7 +264,7 @@ export const SocialProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           const parsed = JSON.parse(saved) as Reel[];
           if (Array.isArray(parsed) && parsed.length > 0) {
             return parsed
-              .filter((r) => !isVideoContentExpired(r))
+              .filter((r) => !BUILT_IN_DEMO_PROFILE_IDS.has(r.creatorId) && !isVideoContentExpired(r))
               .map((r) => ({ ...r, videoUrl: sanitizeVideoUrl(r.videoUrl) || '' }));
           }
         } catch (e) {
@@ -354,7 +272,7 @@ export const SocialProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         }
       }
     }
-    return SEED_REELS;
+    return [];
   });
 
   // 4. Saved posts
@@ -363,92 +281,31 @@ export const SocialProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const saved = localStorage.getItem(LS_SAVED_POSTS);
       if (saved) {
         try {
-          return JSON.parse(saved);
+          const parsed = JSON.parse(saved);
+          if (Array.isArray(parsed)) {
+            return parsed.filter((id) => typeof id === 'string' && id !== 'post_001');
+          }
         } catch (e) {
           console.error('Failed to parse saved posts', e);
         }
       }
     }
-    return ['post_001'];
-  });
-
-  // 5. Friendships state (Cloud-first + demo user support)
-  const [demoRemovedIds, setDemoRemovedIds] = useState<string[]>(() => {
-    if (typeof window !== 'undefined') {
-      try {
-        const raw = localStorage.getItem(LS_REMOVED_DEMO_FRIENDS);
-        if (raw) return JSON.parse(raw);
-      } catch {
-        // ignore
-      }
-    }
     return [];
   });
 
-  const [friendIds, setFriendIds] = useState<string[]>(() => {
-    if (typeof window !== 'undefined' && isPrimaryDemoUser) {
-      const saved = localStorage.getItem(LS_FRIENDS);
-      if (saved) {
-        try {
-          return JSON.parse(saved);
-        } catch {
-          // ignore
-        }
-      }
-    }
-    return isPrimaryDemoUser ? ['usr_jit_002', 'usr_jit_003'] : [];
-  });
-
-  const [pendingIncomingRequestIds, setPendingIncomingRequestIds] = useState<string[]>(() => {
-    if (typeof window !== 'undefined' && isPrimaryDemoUser) {
-      const saved = localStorage.getItem(LS_PENDING_IN);
-      if (saved) {
-        try {
-          return JSON.parse(saved);
-        } catch {
-          // ignore
-        }
-      }
-    }
-    return isPrimaryDemoUser ? ['usr_jit_004'] : [];
-  });
-
-  const [pendingOutgoingRequestIds, setPendingOutgoingRequestIds] = useState<string[]>(() => {
-    if (typeof window !== 'undefined' && isPrimaryDemoUser) {
-      const saved = localStorage.getItem(LS_PENDING_OUT);
-      if (saved) {
-        try {
-          return JSON.parse(saved);
-        } catch {
-          // ignore
-        }
-      }
-    }
-    return [];
-  });
+  // 5. Friendships state (strictly Firestore cloud-hydrated)
+  const [friendIds, setFriendIds] = useState<string[]>([]);
+  const [pendingIncomingRequestIds, setPendingIncomingRequestIds] = useState<string[]>([]);
+  const [pendingOutgoingRequestIds, setPendingOutgoingRequestIds] = useState<string[]>([]);
 
   // Reset per-user friend lists cleanly when switching accounts
   useEffect(() => {
+    setFriendIds([]);
+    setPendingIncomingRequestIds([]);
+    setPendingOutgoingRequestIds([]);
     if (!currentUser) {
-      setFriendIds([]);
-      setPendingIncomingRequestIds([]);
-      setPendingOutgoingRequestIds([]);
       setCloudNotifications([]);
       setFriendRequests([]);
-      return;
-    }
-    if (currentUser.id === 'usr_jit_primary_001') {
-      const blocked = new Set(demoRemovedIds);
-      setFriendIds((prev) =>
-        Array.from(new Set([...prev, ...['usr_jit_002', 'usr_jit_003'].filter((id) => !blocked.has(id))]))
-      );
-      setPendingIncomingRequestIds((prev) =>
-        Array.from(new Set([...prev, ...['usr_jit_004'].filter((id) => !blocked.has(id))]))
-      );
-    } else {
-      setFriendIds([]);
-      setPendingIncomingRequestIds([]);
-      setPendingOutgoingRequestIds([]);
     }
   }, [currentUser?.id]);
 
@@ -459,27 +316,13 @@ export const SocialProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       return;
     }
     const uid = currentUser.id;
-    const isDemo = uid === 'usr_jit_primary_001';
-    const blockedDemo = new Set(demoRemovedIds);
     setFriendsHydratedForUserId(null);
 
     const unsubReqs = subscribeToFirestoreFriendRequests(uid, (state) => {
       setFriendRequests(state.requests);
-      if (isDemo) {
-        const defaultFriends = ['usr_jit_002', 'usr_jit_003'].filter(
-          (id) => !blockedDemo.has(id) && !state.incomingPendingIds.includes(id)
-        );
-        const defaultIn = ['usr_jit_004'].filter(
-          (id) => !blockedDemo.has(id) && !state.acceptedFriendIds.includes(id)
-        );
-        setFriendIds(Array.from(new Set([...state.acceptedFriendIds, ...defaultFriends])));
-        setPendingIncomingRequestIds(Array.from(new Set([...state.incomingPendingIds, ...defaultIn])));
-        setPendingOutgoingRequestIds(state.outgoingPendingIds);
-      } else {
-        setFriendIds(state.acceptedFriendIds);
-        setPendingIncomingRequestIds(state.incomingPendingIds);
-        setPendingOutgoingRequestIds(state.outgoingPendingIds);
-      }
+      setFriendIds(state.acceptedFriendIds);
+      setPendingIncomingRequestIds(state.incomingPendingIds);
+      setPendingOutgoingRequestIds(state.outgoingPendingIds);
       setFriendsHydratedForUserId(uid);
     });
 
@@ -495,7 +338,7 @@ export const SocialProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       unsubReqs();
       unsubNotifs();
     };
-  }, [currentUser?.id, currentUser?.contactNumber, demoRemovedIds]);
+  }, [currentUser?.id, currentUser?.contactNumber]);
 
   // Keep user's local Campus Friends stat synced with live accepted friendIds once Firestore hydrates
   useEffect(() => {
@@ -536,6 +379,7 @@ export const SocialProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         for (const localR of prev) {
           if (
             !byId.has(localR.id) &&
+            !BUILT_IN_DEMO_PROFILE_IDS.has(localR.creatorId) &&
             !deletedReelIdsRef.current.has(localR.id) &&
             !isVideoContentExpired(localR)
           ) {
@@ -543,11 +387,6 @@ export const SocialProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               ...localR,
               videoUrl: sanitizeVideoUrl(localR.videoUrl) || '',
             });
-          }
-        }
-        for (const seedR of SEED_REELS) {
-          if (!byId.has(seedR.id) && !deletedReelIdsRef.current.has(seedR.id)) {
-            byId.set(seedR.id, seedR);
           }
         }
         return Array.from(byId.values()).sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
@@ -638,23 +477,7 @@ export const SocialProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     safeSetLocalStorage(LS_STORIES, stories.slice(0, 30));
     safeSetLocalStorage(LS_REELS, sanitizeReelsForCache(reels));
     safeSetLocalStorage(LS_SAVED_POSTS, savedPostIds);
-    safeSetLocalStorage(LS_REMOVED_DEMO_FRIENDS, demoRemovedIds);
-    if (isPrimaryDemoUser) {
-      safeSetLocalStorage(LS_FRIENDS, friendIds);
-      safeSetLocalStorage(LS_PENDING_IN, pendingIncomingRequestIds);
-      safeSetLocalStorage(LS_PENDING_OUT, pendingOutgoingRequestIds);
-    }
-  }, [
-    posts,
-    stories,
-    reels,
-    savedPostIds,
-    friendIds,
-    pendingIncomingRequestIds,
-    pendingOutgoingRequestIds,
-    demoRemovedIds,
-    isPrimaryDemoUser,
-  ]);
+  }, [posts, stories, reels, savedPostIds]);
 
   useEffect(() => {
     const byId = new Map<string, GlobalAnnouncement>();
@@ -831,7 +654,6 @@ export const SocialProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return Array.from(map.values());
   }, [friendRequests, currentUser?.id]);
 
-  // Combine cloud notifications with initial demo notifications for the demo user
   const notifications: InAppNotification[] = React.useMemo(() => {
     if (!currentUser?.id) return [];
     const seen = new Set<string>();
@@ -842,16 +664,8 @@ export const SocialProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         combined.push(n);
       }
     }
-    if (isPrimaryDemoUser) {
-      for (const n of INITIAL_NOTIFICATIONS) {
-        if (!seen.has(n.id)) {
-          seen.add(n.id);
-          combined.push(n);
-        }
-      }
-    }
     return combined;
-  }, [cloudNotifications, currentUser?.id, isPrimaryDemoUser]);
+  }, [cloudNotifications, currentUser?.id]);
 
   const unreadNotificationCount =
     notifications.filter((n) => !n.isRead).length + pendingIncomingRequestIds.length;
@@ -995,7 +809,7 @@ export const SocialProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const post = posts.find((p) => p.id === postId);
     if (!post) return [];
     const likerIds = post.likedBy || [];
-    const allKnown = [INITIAL_USER, ...INITIAL_FRIENDS, ...(registeredProfiles || []), ...friendRequestPeers];
+    const allKnown = [...(registeredProfiles || []), ...friendRequestPeers];
 
     const matched: UserProfile[] = [];
     const seen = new Set<string>();
@@ -1251,7 +1065,7 @@ export const SocialProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
     const knownPeer =
       targetProfile ||
-      [...registeredProfiles, INITIAL_USER, ...INITIAL_FRIENDS, ...friendRequestPeers].find(
+      [...registeredProfiles, ...friendRequestPeers].find(
         (u) => u.id === userId
       );
 
@@ -1273,16 +1087,12 @@ export const SocialProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       updateCloudFriendsCount(currentUser.id, nextCount).catch(() => {});
       return next;
     });
-    setDemoRemovedIds((prev) => prev.filter((id) => id !== userId));
     respondToFirestoreFriendRequest(userId, currentUser, 'accepted').catch(() => {});
   };
 
   const rejectFriendRequest = (userId: string) => {
     if (!currentUser) return;
     setPendingIncomingRequestIds((prev) => prev.filter((id) => id !== userId));
-    if (isPrimaryDemoUser) {
-      setDemoRemovedIds((prev) => (prev.includes(userId) ? prev : [...prev, userId]));
-    }
     respondToFirestoreFriendRequest(userId, currentUser, 'declined').catch(() => {});
   };
 
@@ -1294,9 +1104,6 @@ export const SocialProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       updateCloudFriendsCount(currentUser.id, nextCount).catch(() => {});
       return next;
     });
-    if (isPrimaryDemoUser) {
-      setDemoRemovedIds((prev) => (prev.includes(userId) ? prev : [...prev, userId]));
-    }
     removeFirestoreFriendship(currentUser.id, userId).catch(() => {});
   };
 

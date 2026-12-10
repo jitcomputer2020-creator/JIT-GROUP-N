@@ -423,7 +423,6 @@ export async function lookupCloudProfileByPhone(
   const mergedDoc = mergeProfileDocs(profileData, userData, profileId);
 
   if (
-    profileId !== 'usr_jit_primary_001' &&
     isCloudTimestampExpired(mergedDoc.lastActiveAt, mergedDoc.lastLoginAt || mergedDoc.lastLogin)
   ) {
     await cleanupExpiredCloudProfile(phoneKey, profileId);
@@ -790,7 +789,6 @@ export async function fetchAllCloudProfilesForAdmin(
               return null;
             }
             if (
-              profileId !== 'usr_jit_primary_001' &&
               isCloudTimestampExpired(data.lastActiveAt, data.lastLoginAt || data.lastLogin)
             ) {
               return null;

@@ -721,12 +721,17 @@ export function chooseLudoAIToken(
     const nextGlobal = ludoLocalToGlobal(playerIndex, next);
     if (nextGlobal !== null) {
       if (LUDO_SAFE_GLOBAL_INDICES.has(nextGlobal)) score += 30;
-      // Check opponent capture opportunity
+      // Check opponent capture opportunity weighted fairly by leader threat (never tunnel on Seat 0 alone)
       if (!LUDO_SAFE_GLOBAL_INDICES.has(nextGlobal)) {
         for (let opp = 0; opp < 4; opp++) {
           if (opp === playerIndex) continue;
-          const hasVictim = allTokens[opp].some((opPos) => ludoLocalToGlobal(opp, opPos) === nextGlobal);
-          if (hasVictim) score += difficulty === 'hard' ? 150 : 90;
+          const oppTokens = allTokens[opp] || [];
+          const hasVictim = oppTokens.some((opPos) => ludoLocalToGlobal(opp, opPos) === nextGlobal);
+          if (hasVictim) {
+            const oppProgress = oppTokens.reduce((sum, p) => sum + (p > 0 ? p : 0), 0);
+            const leaderBonus = oppProgress > 60 ? 35 : 15;
+            score += (difficulty === 'hard' ? 140 : 85) + leaderBonus;
+          }
         }
       }
     }

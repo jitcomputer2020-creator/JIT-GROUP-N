@@ -5,7 +5,6 @@
 
 import React, { createContext, useContext, useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { UserProfile, GameId, MatchHistoryRecord, WalletTransaction } from '../types';
-import { INITIAL_USER, INITIAL_FRIENDS } from '../services/mockData';
 import { getSupabaseClient } from '../lib/supabase';
 import {
   authPersistenceReady,
@@ -43,6 +42,20 @@ export const BUILT_IN_DEMO_PROFILE_IDS = new Set<string>([
   'usr_jit_004',
 ]);
 
+export const DEMO_PROFILE_NAMES = new Set<string>([
+  'prof. ramesh sharma',
+  'priya mukherjee',
+  'arjun verma',
+  'ananya sen',
+]);
+
+export function isDemoProfileLike(profile?: { id?: string; fullName?: string } | null): boolean {
+  if (!profile) return false;
+  if (profile.id && BUILT_IN_DEMO_PROFILE_IDS.has(profile.id)) return true;
+  const cleanName = (profile.fullName || '').trim().toLowerCase();
+  return Boolean(cleanName && DEMO_PROFILE_NAMES.has(cleanName));
+}
+
 export function normalizePhoneDigits(phone: string): string {
   return normalizePhone10(phone);
 }
@@ -50,16 +63,12 @@ export function normalizePhoneDigits(phone: string): string {
 export function isPhoneNumberMatch(a: string, b: string): boolean {
   const na = normalizePhone10(a);
   const nb = normalizePhone10(b);
-  if (!na || !nb) return false;
-  if (na === nb) return true;
-  if (na.length >= 7 && nb.length >= 7 && (na.endsWith(nb) || nb.endsWith(na))) return true;
-  return false;
+  if (na.length !== 10 || nb.length !== 10) return false;
+  return na === nb;
 }
 
 export function isProfileExpired(profile: UserProfile | null | undefined): boolean {
   if (!profile) return false;
-  // System demo account exemption
-  if (profile.id === 'usr_jit_primary_001') return false;
   const lastActiveStr = profile.lastLoginAt || profile.lastLogin || profile.joinedAt;
   if (!lastActiveStr) return false;
   const lastActiveTime = new Date(lastActiveStr).getTime();
@@ -69,7 +78,6 @@ export function isProfileExpired(profile: UserProfile | null | undefined): boole
 
 export function calculateDaysRemaining(profile: UserProfile | null | undefined): number {
   if (!profile) return 180;
-  if (profile.id === 'usr_jit_primary_001') return 180;
   const lastActiveStr = profile.lastLoginAt || profile.lastLogin || profile.joinedAt;
   if (!lastActiveStr) return 180;
   const time = new Date(lastActiveStr).getTime();
@@ -216,6 +224,80 @@ function appendLocalMatchHistory(rec: MatchHistoryRecord) {
   }
 }
 
+function purgeStaleDemoLocalStorage(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const rawCur = localStorage.getItem(LS_CURRENT_USER);
+    if (rawCur) {
+      try {
+        const parsed = JSON.parse(rawCur);
+        if (!parsed?.id || isDemoProfileLike(parsed) || normalizePhoneDigits(parsed.contactNumber || '').length !== 10) {
+          localStorage.removeItem(LS_CURRENT_USER);
+        }
+      } catch {
+        localStorage.removeItem(LS_CURRENT_USER);
+      }
+    }
+
+    const rawProfiles = localStorage.getItem(LS_PROFILES);
+    if (rawProfiles) {
+      try {
+        const list = JSON.parse(rawProfiles);
+        if (Array.isArray(list)) {
+          const filtered = list.filter(
+            (p: UserProfile) =>
+              p?.id &&
+              !isDemoProfileLike(p) &&
+              normalizePhoneDigits(p.contactNumber || '').length === 10
+          );
+          localStorage.setItem(LS_PROFILES, JSON.stringify(filtered));
+        }
+      } catch {
+        localStorage.removeItem(LS_PROFILES);
+      }
+    }
+
+    const filterDemoItems = (storageKey: string, idField: 'authorId' | 'creatorId') => {
+      const raw = localStorage.getItem(storageKey);
+      if (!raw) return;
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          const clean = parsed.filter(
+            (item: any) => item && !BUILT_IN_DEMO_PROFILE_IDS.has(String(item[idField] || ''))
+          );
+          localStorage.setItem(storageKey, JSON.stringify(clean));
+        }
+      } catch {
+        // Non-fatal
+      }
+    };
+
+    filterDemoItems('jit_posts_store_v2', 'authorId');
+    filterDemoItems('jit_stories_store_v2', 'authorId');
+    filterDemoItems('jit_reels_store_v2', 'creatorId');
+
+    localStorage.removeItem('jit_friends_store_v2');
+    localStorage.removeItem('jit_pending_outgoing_v2');
+    localStorage.removeItem('jit_pending_incoming_v2');
+    localStorage.removeItem('jit_removed_demo_friends_v1');
+
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!k) continue;
+      if (k.startsWith('jit_hosted_room_usr_jit_primary_001') || k.startsWith('jit_hosted_room_usr_jit_00')) {
+        keysToRemove.push(k);
+      }
+    }
+    keysToRemove.forEach((k) => localStorage.removeItem(k));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+purgeStaleDemoLocalStorage();
+
 function readPersistedUser(): UserProfile | null {
   if (typeof window === 'undefined') return null;
   if (localStorage.getItem(LS_LOGGED_OUT) === 'true') {
@@ -226,7 +308,10 @@ function readPersistedUser(): UserProfile | null {
   try {
     const parsed = JSON.parse(saved);
     if (parsed && parsed.id) {
+      const normalizedDigits = normalizePhoneDigits(parsed.contactNumber || '');
       if (
+        isDemoProfileLike(parsed) ||
+        normalizedDigits.length !== 10 ||
         isProfileExpired(parsed) ||
         parsed.status === 'deleted' ||
         parsed.status === 'suspended'
@@ -234,7 +319,7 @@ function readPersistedUser(): UserProfile | null {
         localStorage.removeItem(LS_CURRENT_USER);
         return null;
       }
-      return hydrateDailyClaimTimestamp(parsed);
+      return hydrateDailyClaimTimestamp({ ...parsed, contactNumber: normalizedDigits });
     }
   } catch (e) {
     console.error('Failed to parse cached current user', e);
@@ -266,12 +351,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         try {
           const parsed = JSON.parse(saved);
           if (Array.isArray(parsed) && parsed.length > 0) {
-            // Auto-clean any accounts inactive for >180 days, deleted, or removed from quick login
             return parsed.filter(
               (p: UserProfile) =>
+                p &&
+                p.id &&
+                !isDemoProfileLike(p) &&
+                normalizePhoneDigits(p.contactNumber || '').length === 10 &&
                 !isProfileExpired(p) &&
                 p.status !== 'deleted' &&
-                (!removedSet.has(p.id) || BUILT_IN_DEMO_PROFILE_IDS.has(p.id))
+                !removedSet.has(p.id)
             );
           }
         } catch (e) {
@@ -279,7 +367,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
       }
     }
-    return [INITIAL_USER, ...INITIAL_FRIENDS];
+    return [];
   });
 
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(() => readPersistedUser());
@@ -382,6 +470,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 if (
                   cloudLookup?.found &&
                   cloudLookup.profile &&
+                  !BUILT_IN_DEMO_PROFILE_IDS.has(cloudLookup.profile.id) &&
                   cloudLookup.profile.status !== 'deleted' &&
                   cloudLookup.profile.status !== 'suspended'
                 ) {
@@ -390,36 +479,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                     localStorage.setItem(LS_CURRENT_USER, JSON.stringify(cloudLookup.profile));
                     localStorage.removeItem(LS_LOGGED_OUT);
                   }
-                }
-              } else {
-                const nowIso = new Date().toISOString();
-                const restoredUser: UserProfile = {
-                  id: firebaseUser.uid,
-                  contactNumber:
-                    firebaseUser.phoneNumber || firebaseUser.email || firebaseUser.uid.slice(0, 12),
-                  fullName: firebaseUser.displayName || 'JIT Member',
-                  address: 'JIT Campus',
-                  bio: 'Proud member of JIT GROUP campus community.',
-                  avatarUrl: firebaseUser.photoURL || '/assets/aistudio/image_e64e54f2.png',
-                  joinedAt: nowIso,
-                  lastLoginAt: nowIso,
-                  lastLogin: nowIso,
-                  stats: {
-                    friendsCount: 0,
-                    followersCount: 0,
-                    followingCount: 0,
-                    postsCount: 0,
-                    reelsCount: 0,
-                    gamesPlayed: 0,
-                    gamesWon: 0,
-                    rewardPoints: 100,
-                    streakDays: 1,
-                  },
-                };
-                setCurrentUser(restoredUser);
-                if (typeof window !== 'undefined') {
-                  localStorage.setItem(LS_CURRENT_USER, JSON.stringify(restoredUser));
-                  localStorage.removeItem(LS_LOGGED_OUT);
                 }
               }
             }
@@ -523,19 +582,20 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setRegisteredProfiles((prev) => {
           const removedSet = new Set(removedSavedProfileIdsRef.current);
           const map = new Map<string, UserProfile>();
-          // Add existing local state first (excluding expired & removed saved)
+          // Add existing local state first (excluding demo accounts, expired & removed saved)
           for (const p of prev) {
             if (
+              !BUILT_IN_DEMO_PROFILE_IDS.has(p.id) &&
               !isProfileExpired(p) &&
               p.status !== 'deleted' &&
-              (!removedSet.has(p.id) || BUILT_IN_DEMO_PROFILE_IDS.has(p.id))
+              !removedSet.has(p.id)
             ) {
               map.set(p.id, p);
             }
           }
           // Merge server profiles (preserving authoritative Firestore photos/overrides if already loaded)
           for (const sp of activeServerProfiles) {
-            if (removedSet.has(sp.id) && !BUILT_IN_DEMO_PROFILE_IDS.has(sp.id)) continue;
+            if (BUILT_IN_DEMO_PROFILE_IDS.has(sp.id) || removedSet.has(sp.id)) continue;
             const localExisting = Array.from(map.values()).find(
               (p) => isPhoneNumberMatch(p.contactNumber, sp.contactNumber) || p.id === sp.id
             );
@@ -775,8 +835,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     contactNumber: string
   ): Promise<{ success: boolean; error?: string; user?: UserProfile }> => {
     const digits = normalizePhoneDigits(contactNumber);
-    if (!digits || digits.length < 7) {
-      return { success: false, error: 'Please enter a valid contact number (at least 7 digits).' };
+    if (!digits || digits.length !== 10) {
+      return { success: false, error: 'Please enter a valid 10-digit mobile number.' };
     }
 
     const nowIso = new Date().toISOString();
@@ -1001,8 +1061,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     address: string
   ): Promise<{ success: boolean; error?: string; user?: UserProfile; isExisting?: boolean; message?: string }> => {
     const digits = normalizePhoneDigits(contactNumber);
-    if (!digits || digits.length < 7) {
-      return { success: false, error: 'Please enter a valid contact number (at least 7 digits).' };
+    if (!digits || digits.length !== 10) {
+      return { success: false, error: 'Please enter a valid 10-digit mobile number.' };
     }
     if (!fullName.trim()) {
       return { success: false, error: 'Full Name is required.' };
@@ -1602,6 +1662,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const switchUser = (userId: string) => {
+    if (!userId || BUILT_IN_DEMO_PROFILE_IDS.has(userId)) return;
     const target = registeredProfiles.find((p) => p.id === userId);
     if (target && !isProfileExpired(target)) {
       const nowIso = new Date().toISOString();

@@ -17,9 +17,9 @@ import {
   Loader2,
 } from 'lucide-react';
 import { NavTab, UserProfile } from '../../types';
-import { INITIAL_USER, INITIAL_FRIENDS, INITIAL_TOURNAMENTS } from '../../services/mockData';
+import { INITIAL_TOURNAMENTS } from '../../services/mockData';
 import { APP_CONFIG } from '../../constants/branding';
-import { useAuth } from '../../context/AuthContext';
+import { useAuth, BUILT_IN_DEMO_PROFILE_IDS } from '../../context/AuthContext';
 import { useSocial } from '../../context/SocialContext';
 import { fetchPublicDirectory, searchCloudUsers, deriveUsername } from '../../lib/firebase';
 
@@ -100,11 +100,10 @@ export const SearchModal: React.FC<SearchModalProps> = ({ isOpen, onClose, onNav
     const allUsers = [
       ...cloudUsers,
       ...registeredProfiles,
-      INITIAL_USER,
-      ...INITIAL_FRIENDS,
     ].filter(
       (u, idx, arr) =>
         u?.id &&
+        !BUILT_IN_DEMO_PROFILE_IDS.has(u.id) &&
         u.id !== currentUser?.id &&
         u.status !== 'deleted' &&
         arr.findIndex((x) => x.id === u.id) === idx

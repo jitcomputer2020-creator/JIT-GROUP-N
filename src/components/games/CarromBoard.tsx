@@ -21,8 +21,8 @@ import {
   CarromSyncedCoin,
 } from '../../types/multiplayer';
 import { soundFx } from '../../utils/soundFx';
-import { isSameUserId } from '../../lib/firebase';
-import { Target, RotateCcw, Sparkles, MoveHorizontal } from 'lucide-react';
+import { isSameUserId, isBotPlayerId } from '../../lib/firebase';
+import { Target, RotateCcw, Sparkles, MoveHorizontal, Timer } from 'lucide-react';
 
 interface Coin extends CarromSyncedCoin {
   vx: number;
@@ -35,6 +35,7 @@ interface CarromBoardProps {
   currentRoom?: MultiplayerRoom | null;
   activePlayerId?: string;
   firebaseAuthUid?: string | null;
+  turnSecondsLeft?: number | null;
   isWaitingSpectator?: boolean;
   syncedState?: CarromSyncedState | null;
   onSyncMove?: (
@@ -147,6 +148,7 @@ export const CarromBoard: React.FC<CarromBoardProps> = ({
   currentRoom,
   activePlayerId,
   firebaseAuthUid: _firebaseAuthUid,
+  turnSecondsLeft = null,
   isWaitingSpectator = false,
   syncedState,
   onSyncMove,
@@ -167,6 +169,7 @@ export const CarromBoard: React.FC<CarromBoardProps> = ({
   });
   const animRef = useRef<number | null>(null);
   const aiTimerRef = useRef<number | null>(null);
+  const botShotLockRef = useRef<string | null>(null);
   const finishedRef = useRef(false);
   const lastAwardedFinishRef = useRef<string | null>(null);
   const lastAppliedMoveIdRef = useRef<string | null>(null);
@@ -1165,7 +1168,7 @@ export const CarromBoard: React.FC<CarromBoardProps> = ({
             }
             const aiPow = aiDifficulty === 'hard' ? 86 : aiDifficulty === 'medium' ? 76 : 64;
             executeStrike(sx, angleDeg, aiPow, 'opponent', true);
-          }, 700);
+          }, 1200);
         }
       };
 
@@ -1176,12 +1179,19 @@ export const CarromBoard: React.FC<CarromBoardProps> = ({
 
   executeStrikeRef.current = executeStrike;
 
-  // Automated 1.5-second Demo Challenger shot when playing in Random Play `isBotMatch`
+  // Automated 1.2-second Smart AI Bot shot when playing in Bot Match rooms (`seats[turnIndex].isBot`)
   useEffect(() => {
     const room = currentRoom;
+    const roomP1 = room ? room.hostId || room.players[0]?.id || room.player1Id || '' : '';
+    const roomP2 = room ? room.guestId || room.players[1]?.id || room.player2Id || '' : '';
+    const isBotOpponent = Boolean(
+      room &&
+        (room.seats?.some((s) => isSameUserId(s.uid, roomP2) && s.isBot) ||
+          isBotPlayerId(roomP2))
+    );
     if (
       !room ||
-      !room.isBotMatch ||
+      (!room.isBotMatch && !isBotOpponent) ||
       room.status === 'finished' ||
       finishedRef.current ||
       isSimulating ||
@@ -1189,9 +1199,11 @@ export const CarromBoard: React.FC<CarromBoardProps> = ({
     ) {
       return;
     }
-    const roomP1 = room.hostId || room.players[0]?.id || room.player1Id || '';
-    const roomP2 = room.guestId || room.players[1]?.id || room.player2Id || '';
-    if (!roomP1 || !isSameUserId(roomP1, activePlayerId) || !roomP2.startsWith('bot_demo_')) {
+    if (!roomP1 || !isSameUserId(roomP1, activePlayerId) || !isBotOpponent) {
+      return;
+    }
+    const shotLockKey = `${room.roomCode}:${room.lastMove?.moveId || 'init'}:${scores.player}-${scores.opponent}:${turn}`;
+    if (botShotLockRef.current === shotLockKey) {
       return;
     }
 
@@ -1200,14 +1212,16 @@ export const CarromBoard: React.FC<CarromBoardProps> = ({
       if (
         !liveRoom ||
         liveRoom.roomCode !== room.roomCode ||
-        !liveRoom.isBotMatch ||
+        (!liveRoom.isBotMatch && !isBotOpponent) ||
         liveRoom.status === 'finished' ||
         finishedRef.current ||
         isSimulatingRef.current ||
-        turnRef.current !== 'opponent'
+        turnRef.current !== 'opponent' ||
+        botShotLockRef.current === shotLockKey
       ) {
         return;
       }
+      botShotLockRef.current = shotLockKey;
 
       const targets = coinsRef.current.filter(
         (c) => !c.pocketed && (c.type === 'black' || c.type === 'queen')
@@ -1238,10 +1252,10 @@ export const CarromBoard: React.FC<CarromBoardProps> = ({
       }
       const aiPow = aiDifficulty === 'hard' ? 86 : aiDifficulty === 'medium' ? 76 : 64;
       executeStrike(sx, angleDeg, aiPow, 'opponent', true);
-    }, 1500);
+    }, 1200);
 
     return () => window.clearTimeout(timer);
-  }, [activePlayerId, aiDifficulty, currentRoom, executeStrike, isSimulating, turn]);
+  }, [activePlayerId, aiDifficulty, currentRoom, executeStrike, isSimulating, scores.opponent, scores.player, turn]);
 
   const getBoardCoords = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -1419,6 +1433,7 @@ export const CarromBoard: React.FC<CarromBoardProps> = ({
       window.clearTimeout(aiTimerRef.current);
       aiTimerRef.current = null;
     }
+    botShotLockRef.current = null;
     finishedRef.current = false;
     lastAwardedFinishRef.current = null;
     dragRef.current = {
@@ -1474,7 +1489,7 @@ export const CarromBoard: React.FC<CarromBoardProps> = ({
   return (
     <div className="max-w-md mx-auto flex flex-col items-center">
       {/* Top Turn Indicator */}
-      <div className="w-full mb-2.5 flex items-center justify-center">
+      <div className="w-full mb-2.5 flex items-center justify-center gap-2">
         {winnerMsg ? (
           <span className="px-3.5 py-1 rounded-full text-xs font-bold bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-700">
             Match Complete
@@ -1484,14 +1499,28 @@ export const CarromBoard: React.FC<CarromBoardProps> = ({
             Waiting for Friend to Join...
           </span>
         ) : (gameMode === 'ai' && !currentRoom ? turn === 'player' : isAuthorizedMultiplayerActor) ? (
-          <span className="px-4 py-1 rounded-full text-xs font-black bg-emerald-600 text-white shadow-sm ring-2 ring-emerald-300/60 dark:ring-emerald-700/60">
-            Your Turn
+          <span className="px-4 py-1 rounded-full text-xs font-black bg-emerald-600 text-white shadow-sm ring-2 ring-emerald-300/60 dark:ring-emerald-700/60 inline-flex items-center gap-1.5">
+            <span>Your Turn</span>
+            {currentRoom && typeof turnSecondsLeft === 'number' && (
+              <span className="inline-flex items-center gap-0.5 font-mono px-1.5 py-0.5 rounded bg-black/20 text-[10px]">
+                <Timer className="w-2.5 h-2.5" />
+                {turnSecondsLeft}s
+              </span>
+            )}
           </span>
         ) : (
-          <span className="px-4 py-1 rounded-full text-xs font-bold bg-amber-100 dark:bg-amber-950/50 text-amber-800 dark:text-amber-200 border border-amber-300 dark:border-amber-700">
-            {gameMode === 'ai' && !currentRoom
-              ? "AI Bot's Turn"
-              : `${activeTurnOwnerName || opponentTurnName}'s Turn`}
+          <span className="px-4 py-1 rounded-full text-xs font-bold bg-amber-100 dark:bg-amber-950/50 text-amber-800 dark:text-amber-200 border border-amber-300 dark:border-amber-700 inline-flex items-center gap-1.5">
+            <span>
+              {gameMode === 'ai' && !currentRoom
+                ? "AI Bot's Turn"
+                : `${activeTurnOwnerName || opponentTurnName}'s Turn`}
+            </span>
+            {currentRoom && typeof turnSecondsLeft === 'number' && (
+              <span className="inline-flex items-center gap-0.5 font-mono px-1.5 py-0.5 rounded bg-amber-900/15 text-[10px]">
+                <Timer className="w-2.5 h-2.5" />
+                {turnSecondsLeft}s
+              </span>
+            )}
           </span>
         )}
       </div>

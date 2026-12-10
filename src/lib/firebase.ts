@@ -69,6 +69,7 @@ import {
   MultiplayerRoom,
   RoomParticipantInfo,
   RoomPlayer,
+  RoomSeat,
   RoomLastMove,
   InGameChatMessage,
   RoomReaction,
@@ -770,7 +771,6 @@ export async function lookupCloudProfileByPhone(
   const mergedDoc = mergeProfileDocs(profileData, userData, profileId);
 
   if (
-    profileId !== 'usr_jit_primary_001' &&
     isCloudTimestampExpired(mergedDoc.lastActiveAt, mergedDoc.lastLoginAt || mergedDoc.lastLogin)
   ) {
     await cleanupExpiredCloudProfile(phoneKey, profileId);
@@ -1654,15 +1654,6 @@ export async function deleteCloudProfileAsAdmin(profile: UserProfile): Promise<v
  */
 export async function deleteCloudProfileByUser(profile: UserProfile): Promise<void> {
   if (!profile?.id) return;
-  const protectedDemoIds = new Set([
-    'usr_jit_primary_001',
-    'usr_jit_002',
-    'usr_jit_003',
-    'usr_jit_004',
-  ]);
-  if (protectedDemoIds.has(profile.id)) {
-    throw new Error('Built-in demo profiles cannot be permanently deleted.');
-  }
 
   const phoneKey = toCanonicalPhoneKey(profile.contactNumber);
   const rawDigits = normalizeDigitsOnly(profile.contactNumber);
@@ -2163,6 +2154,30 @@ export function buildUnifiedBoardAndMoveFields(
   };
 }
 
+export function isBotPlayerId(id?: string | null): boolean {
+  if (!id) return false;
+  return id.startsWith('bot_demo_') || id.startsWith('bot_') || id === 'ai_bot';
+}
+
+export function buildRoomSeats(players: RoomPlayer[], isBotMatch?: boolean): RoomSeat[] {
+  return (players || []).map((p, idx) => ({
+    seatIndex: idx,
+    uid: p.id,
+    name: p.name || (isBotPlayerId(p.id) ? 'Smart AI Bot' : `Player ${idx + 1}`),
+    isBot: Boolean(p.isBot || isBotPlayerId(p.id) || (isBotMatch && idx > 0 && isBotPlayerId(p.id))),
+    ...(p.color ? { color: p.color } : {}),
+  }));
+}
+
+export function resolveTurnIndexFromUid(seats: RoomSeat[], turnUid?: string | null): number {
+  if (!seats || seats.length === 0) return 0;
+  if (turnUid) {
+    const idx = seats.findIndex((s) => isSameUserId(s.uid, turnUid));
+    if (idx >= 0) return idx;
+  }
+  return 0;
+}
+
 function parseRoomSnapshotData(data: Record<string, any>): MultiplayerRoom {
   let players: RoomPlayer[] = [];
   let waitingPlayers: RoomPlayer[] = [];
@@ -2321,6 +2336,35 @@ function parseRoomSnapshotData(data: Record<string, any>): MultiplayerRoom {
         )
       : undefined;
 
+  const resolvedSeats: RoomSeat[] =
+    Array.isArray(data.seats) && data.seats.length > 0
+      ? data.seats.map((s: any, idx: number) => ({
+          seatIndex: typeof s?.seatIndex === 'number' ? s.seatIndex : idx,
+          uid: String(s?.uid || players[idx]?.id || ''),
+          name: String(s?.name || players[idx]?.name || `Player ${idx + 1}`),
+          isBot: Boolean(s?.isBot || isBotPlayerId(String(s?.uid || players[idx]?.id || ''))),
+          ...(typeof s?.color === 'string' && s.color ? { color: s.color } : {}),
+        }))
+      : buildRoomSeats(players, Boolean(data.isBotMatch));
+  const resolvedTurnIndex =
+    typeof data.currentTurnIndex === 'number' && Number.isFinite(data.currentTurnIndex)
+      ? data.currentTurnIndex
+      : typeof data.turnIndex === 'number' && Number.isFinite(data.turnIndex)
+      ? data.turnIndex
+      : resolveTurnIndexFromUid(resolvedSeats, resolvedTurnUserId);
+  const resolvedTurnStartedAt =
+    typeof data.turnTimestamp === 'number' && Number.isFinite(data.turnTimestamp)
+      ? data.turnTimestamp
+      : typeof data.turnStartedAt === 'number' && Number.isFinite(data.turnStartedAt)
+      ? data.turnStartedAt
+      : lastUpdatedMs;
+  const resolvedWinnerUid =
+    typeof data.winnerUid === 'string'
+      ? data.winnerUid
+      : typeof data.winnerId === 'string'
+      ? data.winnerId
+      : null;
+
   return {
     roomCode: String(data.roomCode || resolvedRoomId),
     roomId: resolvedRoomId,
@@ -2347,6 +2391,7 @@ function parseRoomSnapshotData(data: Record<string, any>): MultiplayerRoom {
     isBotMatch: Boolean(data.isBotMatch),
     activeSeatLimit,
     players,
+    seats: resolvedSeats,
     waitingPlayers,
     reactions,
     mutedVoiceIds,
@@ -2363,8 +2408,13 @@ function parseRoomSnapshotData(data: Record<string, any>): MultiplayerRoom {
         : null,
     currentTurn: resolvedTurnUserId,
     currentTurnUserId: resolvedTurnUserId,
+    turnIndex: resolvedTurnIndex,
+    currentTurnIndex: resolvedTurnIndex,
+    turnStartedAt: resolvedTurnStartedAt,
+    turnTimestamp: resolvedTurnStartedAt,
     scores: resolvedScores,
-    winnerId: typeof data.winnerId === 'string' ? data.winnerId : null,
+    winnerId: resolvedWinnerUid,
+    winnerUid: resolvedWinnerUid,
     isDraw: Boolean(data.isDraw),
     diceRoll: resolvedDiceRoll,
     lastMove: resolvedLastMove,
@@ -2682,6 +2732,8 @@ export async function createFirestoreGameRoom(
     };
     const initState = buildInitialGameStateForGame(gameId, `start_${Date.now()}`);
     const unifiedFields = buildUnifiedBoardAndMoveFields(initState, 'ROOM_CREATED', hostPlayer.id, null);
+    const createdSeats = buildRoomSeats(players, false);
+    const nowCreatedMs = Date.now();
     const payload = {
       roomCode: chosenCode,
       roomId: chosenCode,
@@ -2706,6 +2758,7 @@ export async function createFirestoreGameRoom(
       isOpenGroup,
       activeSeatLimit: safeSeatLimit,
       playersJson: JSON.stringify(players),
+      seats: createdSeats,
       waitingPlayersJson: '[]',
       reactionsJson: '[]',
       mutedVoiceIdsJson: '[]',
@@ -2724,11 +2777,16 @@ export async function createFirestoreGameRoom(
         : {}),
       scores: { [hostPlayer.id]: 0 },
       winnerId: null,
+      winnerUid: null,
       isDraw: false,
       messagesJson: '[]',
       moveAction: 'ROOM_CREATED',
       currentTurn: hostPlayer.id,
       currentTurnUserId: hostPlayer.id,
+      turnIndex: 0,
+      currentTurnIndex: 0,
+      turnStartedAt: nowCreatedMs,
+      turnTimestamp: nowCreatedMs,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
       lastUpdated: serverTimestamp(),
@@ -2970,10 +3028,13 @@ export async function joinFirestoreGameRoom(
             )
           : existingTankState || null;
 
+      const joinSeats = buildRoomSeats(nextPlayers, Boolean(parsed.isBotMatch));
+      const joinNowMs = Date.now();
       tx.update(roomRef, {
         roomId: parsed.roomCode,
         gameType: parsed.gameId,
         playersJson: JSON.stringify(nextPlayers),
+        seats: joinSeats,
         host: hostInfo,
         guest: guestInfo,
         player1: p1Id,
@@ -2989,6 +3050,7 @@ export async function joinFirestoreGameRoom(
         guestId: p2Id || null,
         scores: mergedScores,
         winnerId: null,
+        winnerUid: null,
         isDraw: false,
         status: nextStatus,
         ...(isStarting && unifiedStartFields
@@ -3001,6 +3063,10 @@ export async function joinFirestoreGameRoom(
               moveAction: 'GAME_START',
               currentTurn: firstTurnId,
               currentTurnUserId: firstTurnId,
+              turnIndex: 0,
+              currentTurnIndex: 0,
+              turnStartedAt: joinNowMs,
+              turnTimestamp: joinNowMs,
             }
           : {}),
         lastUpdated: serverTimestamp(),
@@ -3954,6 +4020,7 @@ export async function quickMatchFirestoreRoom(
             gameId,
             gameType: gameId,
             playersJson: JSON.stringify(nextPlayers),
+            seats: buildRoomSeats(nextPlayers, false),
             host: hostObj,
             guest: guestObj,
             player1Id: joinedPlayer1Id,
@@ -3969,6 +4036,7 @@ export async function quickMatchFirestoreRoom(
             isPublicMatch: true,
             scores: initialScores,
             winnerId: null,
+            winnerUid: null,
             isDraw: false,
             status: nextStatus,
             gameStateJson: JSON.stringify(updatedGameState),
@@ -3977,6 +4045,10 @@ export async function quickMatchFirestoreRoom(
             moveAction: 'GAME_START',
             currentTurn: joinedPlayer1Id,
             currentTurnUserId: joinedPlayer1Id,
+            turnIndex: 0,
+            currentTurnIndex: 0,
+            turnStartedAt: nowMs,
+            turnTimestamp: nowMs,
             lastUpdated: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
@@ -4239,6 +4311,7 @@ export async function activateDemoOpponentInRoom(
         avatar: cleanBotAvatar,
         isHost: false,
         isReady: true,
+        isBot: true,
         color: 'Yellow',
         joinedAtMs: Date.now(),
       };
@@ -4246,9 +4319,12 @@ export async function activateDemoOpponentInRoom(
         id: botPlayer.id,
         name: cleanBotName,
         avatar: cleanBotAvatar,
+        isBot: true,
       };
       const nextPlayers = [...parsed.players, botEntry];
-      const startId = `start_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const botSeats = buildRoomSeats(nextPlayers, true);
+      const botStartMs = Date.now();
+      const startId = `start_${botStartMs}_${Math.random().toString(36).slice(2, 6)}`;
       const nextGameState = buildInitialGameStateForGame(gameId, startId, parsed.gameState || {});
       const unifiedStart = buildUnifiedBoardAndMoveFields(nextGameState, 'GAME_START', joinedPlayer1Id);
       const hostInfo: RoomParticipantInfo = {
@@ -4270,13 +4346,14 @@ export async function activateDemoOpponentInRoom(
 
       const initialTankMatch =
         gameId === 'tank_battle'
-          ? buildInitialTankMatchState(startId, Date.now(), parsed.players)
+          ? buildInitialTankMatchState(startId, botStartMs, parsed.players)
           : null;
 
       tx.update(roomRef, {
         roomId: cleanCode,
         gameType: gameId,
         playersJson: JSON.stringify(nextPlayers),
+        seats: botSeats,
         host: hostInfo,
         guest: guestInfo,
         player1Id: joinedPlayer1Id,
@@ -4293,6 +4370,7 @@ export async function activateDemoOpponentInRoom(
         isBotMatch: true,
         scores: initialScores,
         winnerId: null,
+        winnerUid: null,
         isDraw: false,
         status: 'playing',
         gameStateJson: JSON.stringify(nextGameState),
@@ -4301,6 +4379,10 @@ export async function activateDemoOpponentInRoom(
       moveAction: 'GAME_START',
       currentTurn: joinedPlayer1Id,
       currentTurnUserId: joinedPlayer1Id,
+      turnIndex: 0,
+      currentTurnIndex: 0,
+      turnStartedAt: botStartMs,
+      turnTimestamp: botStartMs,
       lastUpdated: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
@@ -4644,18 +4726,25 @@ export async function startFirestoreGameRoom(
       gameId === 'tank_battle'
         ? buildInitialTankMatchState(startId, Date.now(), parsedExisting?.players)
         : null;
+    const startNowMs = Date.now();
     await updateDoc(roomRef, {
       status: 'playing',
       gameType: gameId || 'tictactoe',
       ...(resolvedHost ? { hostId: resolvedHost } : {}),
       guestId: resolvedGuest,
+      ...(parsedExisting ? { seats: buildRoomSeats(parsedExisting.players, parsedExisting.isBotMatch) } : {}),
       gameStateJson: JSON.stringify(hydratedState),
       ...unified,
       ...(initialTankState ? { tankBattle: initialTankState, tankMatch: initialTankState } : {}),
       winnerId: null,
+      winnerUid: null,
       isDraw: false,
       currentTurn: turnId,
       currentTurnUserId: turnId,
+      turnIndex: 0,
+      currentTurnIndex: 0,
+      turnStartedAt: startNowMs,
+      turnTimestamp: startNowMs,
       moveAction: 'GAME_START',
       lastUpdated: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -4720,25 +4809,166 @@ export async function pushFirestoreGameMove(
       ? newGameState.isDraw
       : undefined;
 
+  const roomRef = doc(db, COL.gameRooms, cleanCode);
   try {
-    await updateDoc(doc(db, COL.gameRooms, cleanCode), {
-      gameStateJson: JSON.stringify(newGameState),
-      ...unified,
-      ...(resolvedScores ? { scores: resolvedScores } : {}),
-      ...(resolvedWinnerId !== undefined ? { winnerId: resolvedWinnerId } : {}),
-      ...(resolvedIsDraw !== undefined ? { isDraw: resolvedIsDraw } : {}),
-      moveAction: String(moveAction).slice(0, 40),
-      currentTurn: turnId,
-      currentTurnUserId: turnId,
-      status: normalizedStatus,
-      lastUpdated: serverTimestamp(),
-      updatedAt: serverTimestamp(),
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(roomRef);
+      if (!snap.exists()) return;
+      const parsed = parseRoomSnapshotData(snap.data());
+      if (parsed.status === 'finished' && normalizedStatus !== 'finished' && moveAction !== 'REMATCH') {
+        return;
+      }
+      const seats = parsed.seats || buildRoomSeats(parsed.players, parsed.isBotMatch);
+      const nextTurnIndex = resolveTurnIndexFromUid(seats, turnId);
+      const nowMs = Date.now();
+
+      tx.update(roomRef, {
+        gameStateJson: JSON.stringify(newGameState),
+        ...unified,
+        seats,
+        turnIndex: nextTurnIndex,
+        currentTurnIndex: nextTurnIndex,
+        turnStartedAt: nowMs,
+        turnTimestamp: nowMs,
+        ...(resolvedScores ? { scores: resolvedScores } : {}),
+        ...(resolvedWinnerId !== undefined ? { winnerId: resolvedWinnerId, winnerUid: resolvedWinnerId } : {}),
+        ...(resolvedIsDraw !== undefined ? { isDraw: resolvedIsDraw } : {}),
+        moveAction: String(moveAction).slice(0, 40),
+        currentTurn: turnId,
+        currentTurnUserId: turnId,
+        status: normalizedStatus,
+        lastUpdated: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
     });
   } catch (err: any) {
     if (err?.code === 'permission-denied') {
       handleFirestoreError(err, OperationType.UPDATE, `gameRooms/${cleanCode}`);
     }
     console.warn('Firestore pushGameMove notice:', err);
+  }
+}
+
+export async function skipMultiplayerTurnOnTimeoutFirestore(
+  roomCode: string,
+  expectedTurnUid: string,
+  expectedTurnStartedAt: number
+): Promise<{ skipped: boolean; nextTurnUid?: string }> {
+  const cleanCode = normalizeRoomId(roomCode);
+  if (!cleanCode || !expectedTurnUid) return { skipped: false };
+  const roomRef = doc(db, COL.gameRooms, cleanCode);
+  try {
+    return await runTransaction(db, async (tx) => {
+      const snap = await tx.get(roomRef);
+      if (!snap.exists()) return { skipped: false };
+      const parsed = parseRoomSnapshotData(snap.data());
+      if (parsed.status === 'finished' || parsed.status === 'waiting') {
+        return { skipped: false };
+      }
+      const seats = parsed.seats || buildRoomSeats(parsed.players, parsed.isBotMatch);
+      if (seats.length < 2) return { skipped: false };
+
+      const curTurnUid = parsed.currentTurn || parsed.currentTurnUserId || seats[0]?.uid || '';
+      if (!isSameUserId(curTurnUid, expectedTurnUid)) {
+        return { skipped: false };
+      }
+      const curIdx = resolveTurnIndexFromUid(seats, curTurnUid);
+      const curSeat = seats[curIdx];
+      if (!curSeat || curSeat.isBot) {
+        return { skipped: false };
+      }
+      const recordedStart = Number(parsed.turnTimestamp || parsed.turnStartedAt || 0);
+      if (expectedTurnStartedAt > 0 && recordedStart > 0 && Math.abs(recordedStart - expectedTurnStartedAt) > 1500) {
+        return { skipped: false };
+      }
+      const nowMs = Date.now();
+      if (recordedStart > 0 && nowMs - recordedStart < 11200) {
+        return { skipped: false };
+      }
+
+      const nextIdx = (curIdx + 1) % seats.length;
+      const nextSeat = seats[nextIdx];
+      if (!nextSeat) return { skipped: false };
+
+      const prevState = parsed.boardState && typeof parsed.boardState === 'object' ? { ...parsed.boardState } : {};
+      const nextMoveSeq = Number(prevState.moveSeq || 0) + 1;
+      const skipMoveId = `skip_${nowMs}_${Math.random().toString(36).slice(2, 5)}`;
+      let moveAction = 'STATE_SYNC';
+
+      if (parsed.gameId === 'ludo') {
+        moveAction = 'LUDO_MOVE';
+        const ludoSeat = seats.length <= 2 ? (nextIdx === 0 ? 0 : 2) : nextIdx;
+        prevState.turn = ludoSeat;
+        prevState.currentTurn = nextSeat.uid;
+        prevState.phase = 'roll';
+        prevState.canRoll = true;
+        prevState.canMove = false;
+        prevState.legalTokens = [];
+        prevState.consecutiveSixes = 0;
+        const prevLog = Array.isArray(prevState.log) ? prevState.log : [];
+        prevState.log = [`⏱️ ${curSeat.name} timed out — turn skipped!`, ...prevLog.slice(0, 4)];
+      } else if (parsed.gameId === 'snake_ladder') {
+        moveAction = 'SL_MOVE';
+        prevState.turn = nextIdx === 0 ? 'p1' : 'p2';
+        prevState.currentTurn = nextSeat.uid;
+        prevState.message = `⏱️ ${curSeat.name} timed out — ${nextSeat.name}'s turn!`;
+      } else if (parsed.gameId === 'chess') {
+        moveAction = 'CHESS_MOVE';
+        prevState.turn = nextIdx === 0 ? 'white' : 'black';
+        prevState.currentTurn = nextSeat.uid;
+        const prevLog = Array.isArray(prevState.log) ? prevState.log : [];
+        prevState.log = [`⏱️ ${curSeat.name} timed out — turn passed`, ...prevLog.slice(0, 4)];
+      } else if (parsed.gameId === 'carrom') {
+        moveAction = 'CARROM_MOVE';
+        prevState.turn = nextIdx === 0 ? 'player' : 'opponent';
+        prevState.currentTurn = nextSeat.uid;
+        const prevLog = Array.isArray(prevState.statusLog) ? prevState.statusLog : [];
+        prevState.statusLog = [`⏱️ ${curSeat.name} timed out — turn passed.`, ...prevLog.slice(0, 3)];
+      } else if (parsed.gameId === 'spin_wheel') {
+        moveAction = 'SPIN_MOVE';
+        prevState.isSpinning = false;
+        prevState.currentTurn = nextSeat.uid;
+      } else if (parsed.gameId === 'tictactoe') {
+        moveAction = 'TTT_MOVE';
+      }
+
+      const stamped = {
+        ...prevState,
+        moveId: skipMoveId,
+        moveSeq: nextMoveSeq,
+        byPlayerId: curSeat.uid,
+        timestamp: nowMs,
+      };
+      const unified = buildUnifiedBoardAndMoveFields(
+        stamped,
+        moveAction,
+        curSeat.uid,
+        undefined,
+        `${curSeat.name} timed out -> turn skipped`
+      );
+
+      tx.update(roomRef, {
+        gameStateJson: JSON.stringify(stamped),
+        ...unified,
+        seats,
+        turnIndex: nextIdx,
+        currentTurnIndex: nextIdx,
+        turnStartedAt: nowMs,
+        turnTimestamp: nowMs,
+        moveAction,
+        currentTurn: nextSeat.uid,
+        currentTurnUserId: nextSeat.uid,
+        lastUpdated: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      return { skipped: true, nextTurnUid: nextSeat.uid };
+    });
+  } catch (err: any) {
+    if (err?.code !== 'permission-denied') {
+      console.warn('skipMultiplayerTurnOnTimeoutFirestore notice:', err);
+    }
+    return { skipped: false };
   }
 }
 
@@ -5660,16 +5890,23 @@ export async function rematchFirestoreGameRoom(
     ? buildInitialTankMatchState(roundStartId, countdownStartedAt, roomPlayers)
     : null;
   try {
+    const rematchNowMs = Date.now();
     await updateDoc(doc(db, COL.gameRooms, cleanCode), {
       status: 'playing',
       gameStateJson: JSON.stringify(stampedReset),
       ...unified,
       ...(initialTankState ? { tankBattle: initialTankState, tankMatch: initialTankState } : {}),
+      ...(roomPlayers ? { seats: buildRoomSeats(roomPlayers) } : {}),
       winnerId: null,
+      winnerUid: null,
       isDraw: false,
       moveAction: 'REMATCH',
       currentTurn: turnId,
       currentTurnUserId: turnId,
+      turnIndex: 0,
+      currentTurnIndex: 0,
+      turnStartedAt: rematchNowMs,
+      turnTimestamp: rematchNowMs,
       lastUpdated: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });

@@ -4,7 +4,8 @@
  *
  * Shared Real-Time Multiplayer Room Hook
  * Binds any active game board to its Firestore `gameRooms/{roomId}` document via onSnapshot,
- * tracks Firebase Auth UID in real time, enforces strict turn authorization across all games,
+ * tracks Firebase Auth UID in real time, enforces strict seat/turn authorization across all games,
+ * drives the synchronized 12-second human turn countdown timer with atomic timeout auto-skip,
  * deduplicates move sequences, and broadcasts moves/transactional Quiz answers atomically.
  */
 
@@ -18,7 +19,11 @@ import {
   subscribeToGameRoom,
   pushFirestoreGameMove,
   pushFirestoreQuizAnswer,
+  skipMultiplayerTurnOnTimeoutFirestore,
   buildUnifiedBoardAndMoveFields,
+  buildRoomSeats,
+  resolveTurnIndexFromUid,
+  isBotPlayerId,
   isSameUserId,
 } from '../lib/firebase';
 
@@ -30,6 +35,17 @@ const TURN_VALIDATED_ACTIONS = new Set([
   'CARROM_MOVE',
   'SPIN_MOVE',
 ]);
+
+const TURN_TIMER_GAMES = new Set([
+  'tictactoe',
+  'ludo',
+  'chess',
+  'snake_ladder',
+  'carrom',
+  'spin_wheel',
+]);
+
+const HUMAN_TURN_LIMIT_MS = 12000;
 
 interface UseMultiplayerRoomOptions {
   activePlayerId: string;
@@ -45,11 +61,19 @@ export function useMultiplayerRoom({
   const [firebaseAuthUid, setFirebaseAuthUid] = useState<string | null>(
     () => auth.currentUser?.uid || null
   );
+  const [turnSecondsLeft, setTurnSecondsLeft] = useState<number | null>(null);
+  const [isHumanTurnTimerActive, setIsHumanTurnTimerActive] = useState(false);
+
   const firebaseAuthUidRef = useRef<string | null>(firebaseAuthUid);
   const activePlayerIdRef = useRef<string>(activePlayerId);
   const roomUnsubRef = useRef<(() => void) | null>(null);
   const roomMoveCounterRef = useRef<number>(0);
   const appliedMoveIdsRef = useRef<Set<string>>(new Set());
+  const timeoutSkipLockRef = useRef<string | null>(null);
+  const fallbackTurnStartRef = useRef<{ key: string; startedAt: number }>({
+    key: '',
+    startedAt: 0,
+  });
 
   useEffect(() => {
     activePlayerIdRef.current = activePlayerId;
@@ -69,11 +93,16 @@ export function useMultiplayerRoom({
       roomUnsubRef.current();
       roomUnsubRef.current = null;
     }
+    timeoutSkipLockRef.current = null;
+    fallbackTurnStartRef.current = { key: '', startedAt: 0 };
+    setTurnSecondsLeft(null);
+    setIsHumanTurnTimerActive(false);
   }, []);
 
   const resetMoveTracking = useCallback(() => {
     roomMoveCounterRef.current = 0;
     appliedMoveIdsRef.current.clear();
+    timeoutSkipLockRef.current = null;
   }, []);
 
   const markMoveIdApplied = useCallback((moveId: string): boolean => {
@@ -94,10 +123,126 @@ export function useMultiplayerRoom({
   }, []);
 
   /**
+   * Synchronized 15-second turn countdown & atomic skip watchdog.
+   * Only active when a live human seat (isBot === false) holds the turn
+   * inside a turn-based multiplayer room with at least 2 seated players.
+   */
+  useEffect(() => {
+    const tick = () => {
+      const room = currentRoomRef.current;
+      if (!room) {
+        setTurnSecondsLeft(null);
+        setIsHumanTurnTimerActive(false);
+        return;
+      }
+      if (
+        !TURN_TIMER_GAMES.has(room.gameId) ||
+        room.status === 'finished' ||
+        (room.status === 'waiting' && !room.isOpenGroup)
+      ) {
+        setTurnSecondsLeft(null);
+        setIsHumanTurnTimerActive(false);
+        return;
+      }
+
+      const seats =
+        room.seats && room.seats.length > 0
+          ? room.seats
+          : buildRoomSeats(room.players, room.isBotMatch);
+      if (seats.length < 2) {
+        setTurnSecondsLeft(null);
+        setIsHumanTurnTimerActive(false);
+        return;
+      }
+
+      const turnUid = room.currentTurn || room.currentTurnUserId || seats[0]?.uid || '';
+      if (!turnUid) {
+        setTurnSecondsLeft(null);
+        setIsHumanTurnTimerActive(false);
+        return;
+      }
+
+      const turnIdx = resolveTurnIndexFromUid(seats, turnUid);
+      const activeSeat = seats[turnIdx];
+      if (!activeSeat || activeSeat.isBot || isBotPlayerId(activeSeat.uid)) {
+        setTurnSecondsLeft(null);
+        setIsHumanTurnTimerActive(false);
+        return;
+      }
+
+      // Freeze countdown on Carrom while coins are actively in physics motion
+      if (
+        room.gameId === 'carrom' &&
+        room.boardState &&
+        typeof room.boardState === 'object' &&
+        room.boardState.phase === 'shooting'
+      ) {
+        setTurnSecondsLeft(null);
+        setIsHumanTurnTimerActive(false);
+        return;
+      }
+
+      // Freeze countdown on Spin Wheel while wheel is mid-spin
+      if (
+        room.gameId === 'spin_wheel' &&
+        room.boardState &&
+        typeof room.boardState === 'object' &&
+        room.boardState.isSpinning === true
+      ) {
+        setTurnSecondsLeft(null);
+        setIsHumanTurnTimerActive(false);
+        return;
+      }
+
+      const now = Date.now();
+      let startedAt = Number(room.turnTimestamp || room.turnStartedAt || 0);
+      const turnKey = `${room.roomCode}:${turnUid}:${room.lastMove?.moveId || ''}`;
+      if (!startedAt || startedAt <= 0) {
+        if (fallbackTurnStartRef.current.key !== turnKey) {
+          fallbackTurnStartRef.current = { key: turnKey, startedAt: now };
+        }
+        startedAt = fallbackTurnStartRef.current.startedAt;
+      }
+
+      const elapsed = Math.max(0, now - startedAt);
+      const remainingSec = Math.max(0, Math.min(12, Math.ceil((HUMAN_TURN_LIMIT_MS - elapsed) / 1000)));
+      setIsHumanTurnTimerActive(true);
+      setTurnSecondsLeft(remainingSec);
+
+      const myId = activePlayerIdRef.current;
+      const isTurnOwner = isSameUserId(turnUid, myId);
+      const isHost = isSameUserId(seats[0]?.uid || room.hostId, myId);
+      const isSeatedHuman = seats.some((s) => !s.isBot && isSameUserId(s.uid, myId));
+      const shouldSkip =
+        (isTurnOwner && elapsed >= HUMAN_TURN_LIMIT_MS) ||
+        (isHost && elapsed >= HUMAN_TURN_LIMIT_MS + 700) ||
+        (isSeatedHuman && elapsed >= HUMAN_TURN_LIMIT_MS + 1400);
+
+      if (shouldSkip && startedAt > 0) {
+        const lockKey = `${room.roomCode}:${turnUid}:${startedAt}`;
+        if (timeoutSkipLockRef.current !== lockKey) {
+          timeoutSkipLockRef.current = lockKey;
+          void skipMultiplayerTurnOnTimeoutFirestore(room.roomCode, turnUid, startedAt).then(
+            (res) => {
+              if (!res.skipped && timeoutSkipLockRef.current === lockKey) {
+                timeoutSkipLockRef.current = null;
+              }
+            }
+          );
+        }
+      }
+    };
+
+    tick();
+    const intervalId = window.setInterval(tick, 250);
+    return () => window.clearInterval(intervalId);
+  }, [currentRoomRef]);
+
+  /**
    * Strict turn authorization guard across all multiplayer boards:
    * 1. Rejects waiting-seat spectators and non-seated players.
    * 2. Rejects actions while room is still 'waiting' or guest hasn't joined yet.
-   * 3. Verifies room.currentTurnUserId / room.currentTurn matches activePlayerId AND expectedSeatPlayerId.
+   * 3. Verifies room.currentTurnUserId / room.currentTurn / seats[turnIndex] matches activePlayerId AND expectedSeatPlayerId.
    */
   const isAuthorizedTurnActor = useCallback((expectedSeatPlayerId?: string): boolean => {
     const room = currentRoomRef.current;
@@ -133,9 +278,14 @@ export function useMultiplayerRoom({
       return false;
     }
 
+    const seats =
+      room.seats && room.seats.length > 0
+        ? room.seats
+        : buildRoomSeats(room.players, room.isBotMatch);
     const turnOwnerId =
       room.currentTurn ||
       room.currentTurnUserId ||
+      (typeof room.turnIndex === 'number' && seats[room.turnIndex]?.uid) ||
       expectedSeatPlayerId ||
       room.hostId ||
       room.players[0]?.id ||
@@ -227,13 +377,25 @@ export function useMultiplayerRoom({
       const normalizedStatus: 'playing' | 'finished' =
         status === 'finished' ? 'finished' : 'playing';
       const unified = buildUnifiedBoardAndMoveFields(stampedState, moveAction, actorId);
+      const seats =
+        room.seats && room.seats.length > 0
+          ? room.seats
+          : buildRoomSeats(room.players, room.isBotMatch);
+      const nextTurnIndex = resolveTurnIndexFromUid(seats, resolvedNextTurn);
 
       const optimisticRoom: MultiplayerRoom = {
         ...room,
+        seats,
         currentTurn: resolvedNextTurn,
         currentTurnUserId: resolvedNextTurn,
+        turnIndex: nextTurnIndex,
+        currentTurnIndex: nextTurnIndex,
+        turnStartedAt: moveTimestamp,
+        turnTimestamp: moveTimestamp,
         ...(options?.scores ? { scores: options.scores } : {}),
-        ...(options?.winnerId !== undefined ? { winnerId: options.winnerId } : {}),
+        ...(options?.winnerId !== undefined
+          ? { winnerId: options.winnerId, winnerUid: options.winnerId }
+          : {}),
         ...(options?.isDraw !== undefined ? { isDraw: options.isDraw } : {}),
         status: normalizedStatus,
         gameState: stampedState,
@@ -306,6 +468,8 @@ export function useMultiplayerRoom({
 
   return {
     firebaseAuthUid,
+    turnSecondsLeft,
+    isHumanTurnTimerActive,
     roomMoveCounterRef,
     isAuthorizedTurnActor,
     attachRoomSubscription,

@@ -8,9 +8,19 @@
  */
 
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
-import { doc, onSnapshot, updateDoc, serverTimestamp } from 'firebase/firestore';
-import { Bot, RotateCcw, Sparkles, Users, Loader2 } from 'lucide-react';
-import { db, auth, COL, handleFirestoreError, OperationType, isSameUserId } from '../../lib/firebase';
+import { doc, onSnapshot, runTransaction, serverTimestamp } from 'firebase/firestore';
+import { Bot, RotateCcw, Sparkles, Users, Loader2, Timer } from 'lucide-react';
+import {
+  db,
+  auth,
+  COL,
+  handleFirestoreError,
+  OperationType,
+  isSameUserId,
+  isBotPlayerId,
+  buildRoomSeats,
+  resolveTurnIndexFromUid,
+} from '../../lib/firebase';
 import { GameId } from '../../types';
 import { AIDifficulty, GameMode, RoomParticipantInfo } from '../../types/multiplayer';
 import { checkTicTacToeWinner, getTicTacToeAIMove } from '../../services/gameAIEngine';
@@ -21,6 +31,7 @@ export interface TicTacToeGameProps {
   gameMode: GameMode;
   aiDifficulty: AIDifficulty;
   localPlayerId: string;
+  turnSecondsLeft?: number | null;
   isWaitingSpectator?: boolean;
   onWaitingSpectatorBlocked?: () => void;
   onOpenModeSelect: () => void;
@@ -147,6 +158,7 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
   gameMode,
   aiDifficulty,
   localPlayerId,
+  turnSecondsLeft = null,
   isWaitingSpectator = false,
   onWaitingSpectatorBlocked,
   onOpenModeSelect,
@@ -169,6 +181,7 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
 
   const isWritingRef = useRef(false);
   const aiTimerRef = useRef<number | null>(null);
+  const botTurnLockRef = useRef<string | null>(null);
   const awardedRoundRef = useRef<string | null>(null);
   const prevBoardJsonRef = useRef<string>('');
 
@@ -323,15 +336,23 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
     }
   }, [isMultiplayer, roomId, roomData, winner, boardState, mySymbol, gameMode, onAwardMatch]);
 
-  // Automated 1.5-second Demo Challenger O move in Random Play `isBotMatch` rooms
+  // Automated 1.2-second Smart AI Bot move in Bot Match rooms (`seats[turnIndex].isBot`)
   useEffect(() => {
+    const seats =
+      Array.isArray(roomData?.seats) && roomData.seats.length > 0
+        ? roomData.seats
+        : undefined;
+    const isBotTurn = Boolean(
+      resolvedTurnUserId &&
+        (seats?.some((s: any) => isSameUserId(s?.uid, resolvedTurnUserId) && (s?.isBot || isBotPlayerId(s?.uid))) ||
+          isBotPlayerId(resolvedTurnUserId))
+    );
     if (
       !isMultiplayer ||
       !roomId ||
-      !roomData?.isBotMatch ||
       !isPlayer1 ||
       !p1Id ||
-      !p2Id.startsWith('bot_demo_') ||
+      !isBotTurn ||
       winner ||
       roomStatus === 'finished' ||
       roomStatus === 'waiting' ||
@@ -340,69 +361,108 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
       return;
     }
 
-    const timer = window.setTimeout(async () => {
-      if (isWritingRef.current) return;
-      const moveIdx = getTicTacToeAIMove(boardState, aiDifficulty);
-      if (moveIdx === -1 || boardState[moveIdx]) return;
+    const turnKey = `${roomId}:${boardState.map((c) => c || '_').join('')}:${resolvedTurnUserId}`;
+    if (botTurnLockRef.current === turnKey) {
+      return;
+    }
 
-      const nextBoard = [...boardState];
-      nextBoard[moveIdx] = 'O';
-      const { winner: nextWinner } = checkTicTacToeWinner(nextBoard);
-      const nextPairScores =
-        nextWinner === 'X' || nextWinner === 'O'
-          ? { ...scores, [nextWinner]: scores[nextWinner] + 1 }
-          : scores;
-      const nextUserScores: Record<string, number> = {
-        [p1Id]: nextPairScores.X,
-        [p2Id]: nextPairScores.O,
-      };
-      const nextWinnerId =
-        nextWinner === 'X' ? p1Id : nextWinner === 'O' ? p2Id : null;
-      const nextIsDraw = nextWinner === 'draw';
-      const nextTurn = nextWinner ? (nextWinnerId || '') : p1Id;
-      const botMoveId = `ttt_${p2Id}_${Date.now()}`;
-      const botTimestamp = Date.now();
+    const timer = window.setTimeout(async () => {
+      if (isWritingRef.current || botTurnLockRef.current === turnKey) return;
+      botTurnLockRef.current = turnKey;
+      const moveIdx = getTicTacToeAIMove(boardState, aiDifficulty);
+      if (moveIdx === -1 || boardState[moveIdx]) {
+        botTurnLockRef.current = null;
+        return;
+      }
 
       soundFx.playMove();
       isWritingRef.current = true;
       try {
         const roomRef = doc(db, COL.gameRooms, roomId);
-        await updateDoc(roomRef, {
-          hostId: p1Id,
-          guestId: p2Id || null,
-          boardState: {
-            board: nextBoard,
-            scores: nextPairScores,
-            result: nextWinner || null,
-            moveId: botMoveId,
-            timestamp: botTimestamp,
-          },
-          gameStateJson: JSON.stringify({
-            board: nextBoard,
-            scores: nextPairScores,
-            byPlayerId: p2Id,
-            moveId: botMoveId,
-            timestamp: botTimestamp,
-          }),
-          currentTurn: nextTurn,
-          currentTurnUserId: nextTurn,
-          scores: nextUserScores,
-          winnerId: nextWinnerId,
-          isDraw: nextIsDraw,
-          status: nextWinner ? 'finished' : 'playing',
-          moveAction: 'TTT_MOVE',
-          lastMove: {
-            action: 'TTT_MOVE',
-            moveId: botMoveId,
-            byPlayerId: p2Id,
-            byAuthUid: auth.currentUser?.uid || null,
-            summary: `O -> cell ${moveIdx + 1}`,
-            timestampMs: botTimestamp,
-          },
-          lastUpdated: serverTimestamp(),
-          updatedAt: serverTimestamp(),
+        await runTransaction(db, async (tx) => {
+          const snap = await tx.get(roomRef);
+          if (!snap.exists()) return;
+          const live = snap.data();
+          if (live.status === 'finished') return;
+          const liveTurn = String(live.currentTurn || live.currentTurnUserId || '');
+          if (!isSameUserId(liveTurn, p2Id)) return;
+          const liveBoard = extractBoardFromSnapshot(live.boardState, live.gameState);
+          if (liveBoard[moveIdx]) return;
+
+          const nextBoard = [...liveBoard];
+          nextBoard[moveIdx] = 'O';
+          const { winner: nextWinner } = checkTicTacToeWinner(nextBoard);
+          const liveScores = extractScoresFromSnapshot(live, p1Id, p2Id);
+          const nextPairScores =
+            nextWinner === 'X' || nextWinner === 'O'
+              ? { ...liveScores, [nextWinner]: liveScores[nextWinner] + 1 }
+              : liveScores;
+          const nextUserScores: Record<string, number> = {
+            [p1Id]: nextPairScores.X,
+            [p2Id]: nextPairScores.O,
+          };
+          const nextWinnerId =
+            nextWinner === 'X' ? p1Id : nextWinner === 'O' ? p2Id : null;
+          const nextIsDraw = nextWinner === 'draw';
+          const nextTurn = nextWinner ? (nextWinnerId || '') : p1Id;
+          const botMoveId = `ttt_${p2Id}_${Date.now()}`;
+          const botTimestamp = Date.now();
+          const roomSeats =
+            Array.isArray(live.seats) && live.seats.length > 0
+              ? live.seats
+              : buildRoomSeats(
+                  [
+                    { id: p1Id, name: hostDisplayName, avatar: '', isHost: true, isReady: true, isBot: false },
+                    { id: p2Id, name: guestDisplayName, avatar: '', isHost: false, isReady: true, isBot: true },
+                  ],
+                  true
+                );
+          const nextTurnIndex = resolveTurnIndexFromUid(roomSeats, nextTurn);
+
+          tx.update(roomRef, {
+            hostId: p1Id,
+            guestId: p2Id || null,
+            seats: roomSeats,
+            turnIndex: nextTurnIndex,
+            currentTurnIndex: nextTurnIndex,
+            turnStartedAt: botTimestamp,
+            turnTimestamp: botTimestamp,
+            boardState: {
+              board: nextBoard,
+              scores: nextPairScores,
+              result: nextWinner || null,
+              moveId: botMoveId,
+              timestamp: botTimestamp,
+            },
+            gameStateJson: JSON.stringify({
+              board: nextBoard,
+              scores: nextPairScores,
+              byPlayerId: p2Id,
+              moveId: botMoveId,
+              timestamp: botTimestamp,
+            }),
+            currentTurn: nextTurn,
+            currentTurnUserId: nextTurn,
+            scores: nextUserScores,
+            winnerId: nextWinnerId,
+            winnerUid: nextWinnerId,
+            isDraw: nextIsDraw,
+            status: nextWinner ? 'finished' : 'playing',
+            moveAction: 'TTT_MOVE',
+            lastMove: {
+              action: 'TTT_MOVE',
+              moveId: botMoveId,
+              byPlayerId: p2Id,
+              byAuthUid: auth.currentUser?.uid || null,
+              summary: `O -> cell ${moveIdx + 1}`,
+              timestampMs: botTimestamp,
+            },
+            lastUpdated: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
         });
       } catch (err: any) {
+        botTurnLockRef.current = null;
         if (err?.code === 'permission-denied') {
           handleFirestoreError(err, OperationType.UPDATE, `gameRooms/${roomId}`);
         }
@@ -410,21 +470,23 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
       } finally {
         isWritingRef.current = false;
       }
-    }, 1500);
+    }, 1200);
 
     return () => window.clearTimeout(timer);
   }, [
     aiDifficulty,
     boardState,
+    guestDisplayName,
+    hostDisplayName,
     isMultiplayer,
     isPlayer1,
     p1Id,
     p2Id,
     resolvedTurnUserId,
     roomData?.isBotMatch,
+    roomData?.seats,
     roomId,
     roomStatus,
-    scores,
     winner,
   ]);
 
@@ -466,70 +528,107 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
           return;
         }
 
-        const nextBoard = [...boardState];
-        nextBoard[index] = mySymbol;
-
         const nextTurn = isSameUserId(actorId, p1Id) ? p2Id : p1Id;
-        const { winner: nextWinner } = checkTicTacToeWinner(nextBoard);
-        const nextPairScores =
-          nextWinner === 'X' || nextWinner === 'O'
-            ? { ...scores, [nextWinner]: scores[nextWinner] + 1 }
-            : scores;
-        const nextUserScores: Record<string, number> = {
-          [p1Id]: nextPairScores.X,
-          [p2Id]: nextPairScores.O,
-        };
-        const nextWinnerId =
-          nextWinner === 'X' ? p1Id : nextWinner === 'O' ? p2Id : null;
-        const nextIsDraw = nextWinner === 'draw';
         const moveId = `ttt_${actorId}_${Date.now()}`;
         const nowMs = Date.now();
 
         soundFx.playMove();
         isWritingRef.current = true;
         try {
-          // Direct Firestore Write ONLY — onSnapshot handles UI updates on both devices
+          // Atomic Firestore Transaction — onSnapshot handles UI updates on both devices
           const roomRef = doc(db, COL.gameRooms, roomId);
-          await updateDoc(roomRef, {
-            hostId: p1Id,
-            guestId: p2Id || null,
-            boardState: {
-              board: nextBoard,
-              scores: nextPairScores,
-              result: nextWinner || null,
-              moveId,
-              timestamp: nowMs,
-            },
-            gameStateJson: JSON.stringify({
-              board: nextBoard,
-              scores: nextPairScores,
-              byPlayerId: actorId,
-              moveId,
-              timestamp: nowMs,
-            }),
-            currentTurn: nextTurn,
-            currentTurnUserId: nextTurn,
-            scores: nextUserScores,
-            winnerId: nextWinnerId,
-            isDraw: nextIsDraw,
-            status: nextWinner ? 'finished' : 'playing',
-            moveAction: 'TTT_MOVE',
-            lastMove: {
-              action: 'TTT_MOVE',
-              moveId,
-              byPlayerId: actorId,
-              byAuthUid: auth.currentUser?.uid || null,
-              summary: `${mySymbol} -> cell ${index + 1}`,
-              timestampMs: nowMs,
-            },
-            lastUpdated: serverTimestamp(),
-            updatedAt: serverTimestamp(),
+          await runTransaction(db, async (tx) => {
+            const snap = await tx.get(roomRef);
+            if (!snap.exists()) return;
+            const live = snap.data();
+            if (live.status === 'finished') return;
+            const liveTurn = String(live.currentTurn || live.currentTurnUserId || '');
+            if (!isSameUserId(actorId, liveTurn)) return;
+            const liveBoard = extractBoardFromSnapshot(live.boardState, live.gameState);
+            if (liveBoard[index]) return;
+
+            const nextBoard = [...liveBoard];
+            nextBoard[index] = mySymbol;
+            const { winner: nextWinner } = checkTicTacToeWinner(nextBoard);
+            const liveScores = extractScoresFromSnapshot(live, p1Id, p2Id);
+            const nextPairScores =
+              nextWinner === 'X' || nextWinner === 'O'
+                ? { ...liveScores, [nextWinner]: liveScores[nextWinner] + 1 }
+                : liveScores;
+            const nextUserScores: Record<string, number> = {
+              [p1Id]: nextPairScores.X,
+              [p2Id]: nextPairScores.O,
+            };
+            const nextWinnerId =
+              nextWinner === 'X' ? p1Id : nextWinner === 'O' ? p2Id : null;
+            const nextIsDraw = nextWinner === 'draw';
+            const roomSeats =
+              Array.isArray(live.seats) && live.seats.length > 0
+                ? live.seats
+                : buildRoomSeats(
+                    [
+                      { id: p1Id, name: hostDisplayName, avatar: '', isHost: true, isReady: true, isBot: false },
+                      {
+                        id: p2Id,
+                        name: guestDisplayName,
+                        avatar: '',
+                        isHost: false,
+                        isReady: true,
+                        isBot: isBotPlayerId(p2Id),
+                      },
+                    ],
+                    Boolean(live.isBotMatch)
+                  );
+            const resolvedTurnAfterMove = nextWinner ? (nextWinnerId || '') : nextTurn;
+            const nextTurnIndex = resolveTurnIndexFromUid(roomSeats, resolvedTurnAfterMove);
+
+            tx.update(roomRef, {
+              hostId: p1Id,
+              guestId: p2Id || null,
+              seats: roomSeats,
+              turnIndex: nextTurnIndex,
+              currentTurnIndex: nextTurnIndex,
+              turnStartedAt: nowMs,
+              turnTimestamp: nowMs,
+              boardState: {
+                board: nextBoard,
+                scores: nextPairScores,
+                result: nextWinner || null,
+                moveId,
+                timestamp: nowMs,
+              },
+              gameStateJson: JSON.stringify({
+                board: nextBoard,
+                scores: nextPairScores,
+                byPlayerId: actorId,
+                moveId,
+                timestamp: nowMs,
+              }),
+              currentTurn: resolvedTurnAfterMove,
+              currentTurnUserId: resolvedTurnAfterMove,
+              scores: nextUserScores,
+              winnerId: nextWinnerId,
+              winnerUid: nextWinnerId,
+              isDraw: nextIsDraw,
+              status: nextWinner ? 'finished' : 'playing',
+              moveAction: 'TTT_MOVE',
+              lastMove: {
+                action: 'TTT_MOVE',
+                moveId,
+                byPlayerId: actorId,
+                byAuthUid: auth.currentUser?.uid || null,
+                summary: `${mySymbol} -> cell ${index + 1}`,
+                timestampMs: nowMs,
+              },
+              lastUpdated: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
           });
         } catch (err: any) {
           if (err?.code === 'permission-denied') {
             handleFirestoreError(err, OperationType.UPDATE, `gameRooms/${roomId}`);
           }
-          console.warn('TicTacToe updateDoc failed:', err);
+          console.warn('TicTacToe transaction failed:', err);
         } finally {
           isWritingRef.current = false;
         }
@@ -613,7 +712,7 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
         }
         setAiIsXNext(true);
         setAiThinking(false);
-      }, 420);
+      }, 1200);
     },
     [
       isMultiplayer,
@@ -629,7 +728,8 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
       currentTurn,
       actorId,
       mySymbol,
-      scores,
+      hostDisplayName,
+      guestDisplayName,
       aiBoard,
       aiThinking,
       aiIsXNext,
@@ -640,6 +740,7 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
   );
 
   const handleRematch = useCallback(async () => {
+    botTurnLockRef.current = null;
     if (isMultiplayer) {
       if (!roomId || !roomData || isWaitingSpectator || isWritingRef.current) return;
       const firstTurn = p1Id || String(roomData.hostId || '');
@@ -654,40 +755,72 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
         const roomRef = doc(db, COL.gameRooms, roomId);
         const rematchMoveId = `ttt_rematch_${Date.now()}`;
         const nowMs = Date.now();
-        await updateDoc(roomRef, {
-          hostId: p1Id,
-          guestId: p2Id || null,
-          boardState: {
-            board: emptyBoard,
-            scores,
-            result: null,
-            moveId: rematchMoveId,
-            timestamp: nowMs,
-          },
-          gameStateJson: JSON.stringify({
-            board: emptyBoard,
-            scores,
-            byPlayerId: actorId,
-            moveId: rematchMoveId,
-            timestamp: nowMs,
-          }),
-          currentTurn: firstTurn,
-          currentTurnUserId: firstTurn,
-          scores: preservedScores,
-          winnerId: null,
-          isDraw: false,
-          status: p2Id ? 'playing' : 'waiting',
-          moveAction: 'REMATCH',
-          lastMove: {
-            action: 'REMATCH',
-            moveId: rematchMoveId,
-            byPlayerId: actorId,
-            byAuthUid: auth.currentUser?.uid || null,
-            summary: 'TicTacToe rematch started',
-            timestampMs: nowMs,
-          },
-          lastUpdated: serverTimestamp(),
-          updatedAt: serverTimestamp(),
+        await runTransaction(db, async (tx) => {
+          const snap = await tx.get(roomRef);
+          if (!snap.exists()) return;
+          const live = snap.data();
+          const roomSeats =
+            Array.isArray(live.seats) && live.seats.length > 0
+              ? live.seats
+              : buildRoomSeats(
+                  [
+                    { id: p1Id, name: hostDisplayName, avatar: '', isHost: true, isReady: true, isBot: false },
+                    ...(p2Id
+                      ? [
+                          {
+                            id: p2Id,
+                            name: guestDisplayName,
+                            avatar: '',
+                            isHost: false,
+                            isReady: true,
+                            isBot: isBotPlayerId(p2Id),
+                          },
+                        ]
+                      : []),
+                  ],
+                  Boolean(live.isBotMatch)
+                );
+          tx.update(roomRef, {
+            hostId: p1Id,
+            guestId: p2Id || null,
+            seats: roomSeats,
+            turnIndex: 0,
+            currentTurnIndex: 0,
+            turnStartedAt: nowMs,
+            turnTimestamp: nowMs,
+            boardState: {
+              board: emptyBoard,
+              scores,
+              result: null,
+              moveId: rematchMoveId,
+              timestamp: nowMs,
+            },
+            gameStateJson: JSON.stringify({
+              board: emptyBoard,
+              scores,
+              byPlayerId: actorId,
+              moveId: rematchMoveId,
+              timestamp: nowMs,
+            }),
+            currentTurn: firstTurn,
+            currentTurnUserId: firstTurn,
+            scores: preservedScores,
+            winnerId: null,
+            winnerUid: null,
+            isDraw: false,
+            status: p2Id ? 'playing' : 'waiting',
+            moveAction: 'REMATCH',
+            lastMove: {
+              action: 'REMATCH',
+              moveId: rematchMoveId,
+              byPlayerId: actorId,
+              byAuthUid: auth.currentUser?.uid || null,
+              summary: 'TicTacToe rematch started',
+              timestampMs: nowMs,
+            },
+            lastUpdated: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
         });
       } catch (err: any) {
         if (err?.code === 'permission-denied') {
@@ -707,7 +840,18 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
     setAiBoard(Array<CellValue>(9).fill(null));
     setAiIsXNext(true);
     setAiThinking(false);
-  }, [isMultiplayer, roomId, roomData, isWaitingSpectator, p1Id, p2Id, scores, actorId]);
+  }, [
+    isMultiplayer,
+    roomId,
+    roomData,
+    isWaitingSpectator,
+    p1Id,
+    p2Id,
+    scores,
+    actorId,
+    hostDisplayName,
+    guestDisplayName,
+  ]);
 
   return (
     <div className="max-w-sm mx-auto flex flex-col items-center">
@@ -749,7 +893,7 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
           {isMultiplayer ? `${hostDisplayName} (X)` : 'You (X)'}: {activeScores.X}
         </span>
         <span
-          className={`px-2.5 py-1 rounded-xl text-[11px] font-extrabold shrink-0 transition-colors ${
+          className={`px-2.5 py-1 rounded-xl text-[11px] font-extrabold shrink-0 transition-colors inline-flex items-center gap-1.5 ${
             isMultiplayer && !winner && !isWaitingForFriend
               ? isMyMultiplayerTurn
                 ? 'bg-emerald-500 text-white shadow-sm'
@@ -770,6 +914,15 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
             : isXTurn
             ? 'X Turn'
             : 'O Turn'}
+          {isMultiplayer &&
+            !winner &&
+            !isWaitingForFriend &&
+            typeof turnSecondsLeft === 'number' && (
+              <span className="inline-flex items-center gap-0.5 font-mono px-1.5 py-0.5 rounded bg-black/15 text-[10px]">
+                <Timer className="w-2.5 h-2.5" />
+                {turnSecondsLeft}s
+              </span>
+            )}
         </span>
         <span className={`truncate ${!isXTurn && !winner ? 'text-emerald-500' : 'text-slate-400'}`}>
           {isMultiplayer ? `${guestDisplayName} (O)` : 'AI Bot (O)'}: {activeScores.O}

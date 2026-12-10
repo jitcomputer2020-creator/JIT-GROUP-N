@@ -4,10 +4,9 @@
  */
 
 import React, { useState, useEffect, useMemo } from 'react';
-import { useAuth } from '../context/AuthContext';
+import { useAuth, BUILT_IN_DEMO_PROFILE_IDS } from '../context/AuthContext';
 import { useSocial } from '../context/SocialContext';
 import { UserProfile, NavTab } from '../types';
-import { INITIAL_USER, INITIAL_FRIENDS } from '../services/mockData';
 import { APP_CONFIG } from '../constants/branding';
 import { fetchPublicDirectory, searchCloudUsers, deriveUsername } from '../lib/firebase';
 import {
@@ -98,11 +97,10 @@ export const FriendsView: React.FC<FriendsViewProps> = ({ onNavigate }) => {
       ...cloudUsers,
       ...friendRequestPeers,
       ...(registeredProfiles || []),
-      INITIAL_USER,
-      ...INITIAL_FRIENDS,
     ].filter(
       (p, index, self) =>
         p?.id &&
+        !BUILT_IN_DEMO_PROFILE_IDS.has(p.id) &&
         p.status !== 'deleted' &&
         index === self.findIndex((t) => t.id === p.id)
     );

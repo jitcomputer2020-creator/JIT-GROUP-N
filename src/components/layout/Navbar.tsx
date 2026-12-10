@@ -6,10 +6,9 @@
 import React, { useRef, useState, useEffect, useMemo } from 'react';
 import { NavTab, UserProfile } from '../../types';
 import { APP_CONFIG } from '../../constants/branding';
-import { useAuth } from '../../context/AuthContext';
+import { useAuth, BUILT_IN_DEMO_PROFILE_IDS } from '../../context/AuthContext';
 import { useTheme } from '../../context/ThemeContext';
 import { useSocial } from '../../context/SocialContext';
-import { INITIAL_USER, INITIAL_FRIENDS } from '../../services/mockData';
 import {
   fetchPublicDirectory,
   searchCloudUsers,
@@ -154,9 +153,10 @@ export const Navbar: React.FC<NavbarProps> = ({
     const q = headerQuery.trim().toLowerCase().replace(/^@+/, '');
     if (!q) return [];
     const qDigits = headerQuery.replace(/\D/g, '');
-    const pool = [...cloudDirectory, ...registeredProfiles, INITIAL_USER, ...INITIAL_FRIENDS].filter(
+    const pool = [...cloudDirectory, ...registeredProfiles].filter(
       (p, idx, arr) =>
         p?.id &&
+        !BUILT_IN_DEMO_PROFILE_IDS.has(p.id) &&
         p.id !== currentUser?.id &&
         p.status !== 'deleted' &&
         arr.findIndex((x) => x.id === p.id) === idx

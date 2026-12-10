@@ -4,10 +4,9 @@
  */
 
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
-import { useAuth } from '../context/AuthContext';
+import { useAuth, BUILT_IN_DEMO_PROFILE_IDS } from '../context/AuthContext';
 import { useSocial } from '../context/SocialContext';
 import { Conversation, Message, CallType, CallStatus, NavTab, UserProfile } from '../types';
-import { INITIAL_FRIENDS, INITIAL_USER } from '../services/mockData';
 import { APP_CONFIG } from '../constants/branding';
 import { saveMediaFile, VIDEO_EXPIRY_MS } from '../services/mediaStorage';
 import { sendJitAiChat, JitAiChatTurn } from '../services/aiClient';
@@ -57,67 +56,6 @@ import {
 interface MessagesViewProps {
   onNavigate: (tab: NavTab) => void;
 }
-
-const DEMO_CONVERSATIONS: Conversation[] = [
-  {
-    id: 'conv_001',
-    type: 'direct',
-    name: 'Priya Mukherjee',
-    avatarUrl: INITIAL_FRIENDS[0].avatarUrl,
-    participantIds: ['usr_jit_primary_001', 'usr_jit_002'],
-    participantsMap: {
-      usr_jit_primary_001: { name: INITIAL_USER.fullName, avatar: INITIAL_USER.avatarUrl },
-      usr_jit_002: { name: INITIAL_FRIENDS[0].fullName, avatar: INITIAL_FRIENDS[0].avatarUrl },
-    },
-    lastMessage: {
-      text: 'Are we still on for the Ludo tournament practice at 7 PM?',
-      senderId: 'usr_jit_002',
-      createdAt: '10:45 AM',
-      isRead: false,
-    },
-    unreadCount: 1,
-    updatedAt: '10:45 AM',
-    updatedAtMs: 1,
-  },
-  {
-    id: 'conv_002',
-    type: 'direct',
-    name: 'Arjun Verma',
-    avatarUrl: INITIAL_FRIENDS[1].avatarUrl,
-    participantIds: ['usr_jit_primary_001', 'usr_jit_003'],
-    participantsMap: {
-      usr_jit_primary_001: { name: INITIAL_USER.fullName, avatar: INITIAL_USER.avatarUrl },
-      usr_jit_003: { name: INITIAL_FRIENDS[1].fullName, avatar: INITIAL_FRIENDS[1].avatarUrl },
-    },
-    lastMessage: {
-      text: 'Sent you the room code for Carrom: JIT-4491',
-      senderId: 'usr_jit_003',
-      createdAt: 'Yesterday',
-      isRead: true,
-    },
-    unreadCount: 0,
-    updatedAt: 'Yesterday',
-    updatedAtMs: 0,
-  },
-  {
-    id: 'conv_003',
-    type: 'group',
-    name: 'JIT Tech Club & Gamers',
-    avatarUrl: APP_CONFIG.logoUrl,
-    participantIds: ['usr_jit_primary_001', 'usr_jit_002', 'usr_jit_003'],
-    lastMessage: {
-      text: 'Ananya: Chess blitz registration closes tonight!',
-      senderId: 'usr_jit_004',
-      createdAt: '2 days ago',
-      isRead: true,
-    },
-    unreadCount: 0,
-    updatedAt: '2 days ago',
-    updatedAtMs: 0,
-  },
-];
-
-const DEMO_BASE_MS = Date.now() - 30 * 60 * 1000;
 
 const TYPING_EXPIRY_MS = 4000;
 
@@ -210,42 +148,6 @@ const ConversationRow: React.FC<ConversationRowProps> = React.memo(
 
 ConversationRow.displayName = 'ConversationRow';
 
-const DEMO_SEED_MESSAGES: Message[] = [
-  {
-    id: 'msg_1',
-    conversationId: 'conv_001',
-    senderId: 'usr_jit_002',
-    senderName: 'Priya Mukherjee',
-    content: 'Hi! Have you checked out the new JIT GROUP gaming and calling features?',
-    createdAt: DEMO_BASE_MS,
-    createdAtMs: DEMO_BASE_MS,
-    createdAtLabel: '10:30 AM',
-    status: 'read',
-  },
-  {
-    id: 'msg_2',
-    conversationId: 'conv_001',
-    senderId: 'usr_jit_primary_001',
-    senderName: 'Prof. Ramesh Sharma',
-    content: 'Yes! The WebRTC low-latency calling and real-time state synchronization work seamlessly.',
-    createdAt: DEMO_BASE_MS + 5 * 60 * 1000,
-    createdAtMs: DEMO_BASE_MS + 5 * 60 * 1000,
-    createdAtLabel: '10:35 AM',
-    status: 'read',
-  },
-  {
-    id: 'msg_3',
-    conversationId: 'conv_001',
-    senderId: 'usr_jit_002',
-    senderName: 'Priya Mukherjee',
-    content: 'Are we still on for the Ludo tournament practice at 7 PM?',
-    createdAt: DEMO_BASE_MS + 15 * 60 * 1000,
-    createdAtMs: DEMO_BASE_MS + 15 * 60 * 1000,
-    createdAtLabel: '10:45 AM',
-    status: 'delivered',
-  },
-];
-
 export const MessagesView: React.FC<MessagesViewProps> = ({ onNavigate }) => {
   const { currentUser, registeredProfiles } = useAuth();
   const {
@@ -256,15 +158,9 @@ export const MessagesView: React.FC<MessagesViewProps> = ({ onNavigate }) => {
     friendRequestPeers,
   } = useSocial();
 
-  const isPrimaryDemo = currentUser?.id === 'usr_jit_primary_001';
-
   const [cloudConversations, setCloudConversations] = useState<Conversation[]>([]);
-  const [localConversations, setLocalConversations] = useState<Conversation[]>(() =>
-    isPrimaryDemo ? DEMO_CONVERSATIONS : []
-  );
-  const [activeConvId, setActiveConvId] = useState<string>(() =>
-    isPrimaryDemo ? 'conv_001' : ''
-  );
+  const [localConversations, setLocalConversations] = useState<Conversation[]>([]);
+  const [activeConvId, setActiveConvId] = useState<string>('');
   const [mobileThreadOpen, setMobileThreadOpen] = useState(false);
   const [sidebarTab, setSidebarTab] = useState<'chats' | 'friends'>('chats');
   const [searchQuery, setSearchQuery] = useState('');
@@ -284,9 +180,7 @@ export const MessagesView: React.FC<MessagesViewProps> = ({ onNavigate }) => {
 
   // Messages state
   const [cloudMessages, setCloudMessages] = useState<Message[]>([]);
-  const [localMessages, setLocalMessages] = useState<Message[]>(() =>
-    isPrimaryDemo ? DEMO_SEED_MESSAGES : []
-  );
+  const [localMessages, setLocalMessages] = useState<Message[]>([]);
 
   // JIT AI Chat Companion State
   const JIT_AI_CONV_ID = 'conv_jit_ai';
@@ -331,21 +225,12 @@ export const MessagesView: React.FC<MessagesViewProps> = ({ onNavigate }) => {
   // Reset state smoothly when currentUser switches
   useEffect(() => {
     markingReadIdsRef.current.clear();
+    setLocalConversations([]);
+    setLocalMessages([]);
+    setActiveConvId('');
     if (!currentUser?.id) {
       setCloudConversations([]);
-      setLocalConversations([]);
       setCloudMessages([]);
-      setActiveConvId('');
-      return;
-    }
-    if (currentUser.id === 'usr_jit_primary_001') {
-      setLocalConversations(DEMO_CONVERSATIONS);
-      setLocalMessages(DEMO_SEED_MESSAGES);
-      setActiveConvId((prev) => prev || 'conv_001');
-    } else {
-      setLocalConversations([]);
-      setLocalMessages([]);
-      setActiveConvId('');
     }
   }, [currentUser?.id]);
 
@@ -440,14 +325,14 @@ export const MessagesView: React.FC<MessagesViewProps> = ({ onNavigate }) => {
       setCloudConversations(convs);
       setActiveConvId((prev) => {
         if (prev === JIT_AI_CONV_ID) return prev;
-        if (prev && (convs.some((c) => c.id === prev) || (isPrimaryDemo && prev.startsWith('conv_')))) {
+        if (prev && convs.some((c) => c.id === prev)) {
           return prev;
         }
-        return convs[0]?.id || (isPrimaryDemo ? 'conv_001' : JIT_AI_CONV_ID);
+        return convs[0]?.id || JIT_AI_CONV_ID;
       });
     });
     return () => unsub();
-  }, [currentUser?.id, isPrimaryDemo]);
+  }, [currentUser?.id]);
 
   // Handle deep-linked DM target (`openDirectChat(partner)`)
   useEffect(() => {
@@ -487,42 +372,7 @@ export const MessagesView: React.FC<MessagesViewProps> = ({ onNavigate }) => {
     return () => unsub();
   }, [activeConvId]);
 
-  // Preload Express backend messages only when Express API is available (validates JSON content-type)
-  useEffect(() => {
-    if (!isPrimaryDemo) return;
-    let active = true;
-    (async () => {
-      if (!(await detectExpressBackendAvailable())) return;
-      const res = await safeFetchJson<{ conversations?: Conversation[]; messages?: Message[] }>('/api/messages');
-      if (!active || !res.ok || !res.data) return;
-      const data = res.data;
-      if (Array.isArray(data.conversations) && data.conversations.length > 0) {
-        setLocalConversations((prev) => {
-          const map = new Map<string, Conversation>();
-          data.conversations!.forEach((c: Conversation) => map.set(c.id, c));
-          prev.forEach((c) => {
-            if (!map.has(c.id)) map.set(c.id, c);
-          });
-          return Array.from(map.values());
-        });
-      }
-      if (Array.isArray(data.messages) && data.messages.length > 0) {
-        const normalized = data.messages.map((m, idx) => {
-          const ms = getMessageTime(m) || DEMO_BASE_MS + idx * 60_000;
-          return {
-            ...m,
-            createdAt: ms,
-            createdAtMs: ms,
-            createdAtLabel: formatMessageTime(m),
-          };
-        });
-        setLocalMessages(sortMessagesChronologically(normalized));
-      }
-    })();
-    return () => {
-      active = false;
-    };
-  }, [isPrimaryDemo]);
+  // Real-time conversations come strictly from Firestore subscriptions
 
   // Load Firebase users directory immediately when Messages opens (for Friends & Users sidebar + modals)
   useEffect(() => {
@@ -726,11 +576,10 @@ export const MessagesView: React.FC<MessagesViewProps> = ({ onNavigate }) => {
       ...directoryUsers,
       ...friendRequestPeers,
       ...(registeredProfiles || []),
-      INITIAL_USER,
-      ...INITIAL_FRIENDS,
     ].filter(
       (u, idx, arr) =>
         u?.id &&
+        !BUILT_IN_DEMO_PROFILE_IDS.has(u.id) &&
         u.id !== currentUser?.id &&
         u.status !== 'deleted' &&
         arr.findIndex((x) => x.id === u.id) === idx

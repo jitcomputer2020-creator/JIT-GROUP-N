@@ -55,6 +55,23 @@ const MainLayout: React.FC = () => {
   const [isNotifOpen, setIsNotifOpen] = useState(false);
   const [viewingStory, setViewingStory] = useState<Story | null>(null);
 
+  // Sanitize stray broken paths (e.g. /%20%20%20%20(N)) cleanly to / without breaking /admin or #room-XXXX
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const rawPath = window.location.pathname || '/';
+    if (rawPath !== '/' && !isAdminPathActive()) {
+      try {
+        window.history.replaceState(
+          null,
+          '',
+          '/' + (window.location.search || '') + (window.location.hash || '')
+        );
+      } catch {
+        // Ignore history restriction
+      }
+    }
+  }, []);
+
   useEffect(() => {
     const handlePopState = () => {
       setActiveTab((prev) => {

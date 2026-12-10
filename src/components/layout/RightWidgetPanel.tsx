@@ -3,17 +3,44 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React from 'react';
-import { NavTab } from '../../types';
-import { INITIAL_FRIENDS, INITIAL_TOURNAMENTS } from '../../services/mockData';
+import React, { useEffect, useState } from 'react';
+import { NavTab, UserProfile } from '../../types';
+import { INITIAL_TOURNAMENTS } from '../../services/mockData';
 import { APP_CONFIG } from '../../constants/branding';
-import { Trophy, UserPlus, Gamepad2, ArrowRight } from 'lucide-react';
+import { useAuth, BUILT_IN_DEMO_PROFILE_IDS } from '../../context/AuthContext';
+import { useSocial } from '../../context/SocialContext';
+import { fetchPublicDirectory } from '../../lib/firebase';
+import { Trophy, UserPlus, Gamepad2 } from 'lucide-react';
 
 interface RightWidgetPanelProps {
   onNavigate: (tab: NavTab) => void;
 }
 
 export const RightWidgetPanel: React.FC<RightWidgetPanelProps> = ({ onNavigate }) => {
+  const { currentUser } = useAuth();
+  const { friendIds, setViewingUserId } = useSocial();
+  const [suggestedMembers, setSuggestedMembers] = useState<UserProfile[]>([]);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetchPublicDirectory(12)
+      .then((list) => {
+        if (!cancelled) {
+          setSuggestedMembers(
+            list.filter((u) => u?.id && !BUILT_IN_DEMO_PROFILE_IDS.has(u.id) && u.status !== 'deleted')
+          );
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const visibleSuggestions = suggestedMembers
+    .filter((u) => u.id !== currentUser?.id && !friendIds.includes(u.id))
+    .slice(0, 3);
+
   return (
     <aside className="w-80 shrink-0 hidden xl:flex flex-col gap-5 py-6">
       {/* Active Tournaments Widget */}
@@ -74,37 +101,57 @@ export const RightWidgetPanel: React.FC<RightWidgetPanelProps> = ({ onNavigate }
           </button>
         </div>
 
-        <div className="space-y-2.5">
-          {INITIAL_FRIENDS.slice(0, 3).map((friend) => (
-            <div
-              key={friend.id}
-              className="flex items-center justify-between gap-2 p-2 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors"
+        {visibleSuggestions.length === 0 ? (
+          <div className="text-center py-4 px-2">
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 mb-2">
+              Find and connect with real registered JIT Group members.
+            </p>
+            <button
+              onClick={() => onNavigate('friends')}
+              className="px-3 py-1.5 bg-blue-50 dark:bg-blue-950/50 hover:bg-blue-600 hover:text-white text-blue-600 dark:text-blue-400 rounded-xl text-[11px] font-semibold transition-all"
             >
-              <div className="flex items-center gap-2.5 min-w-0">
-                <img
-                  src={friend.avatarUrl || APP_CONFIG.logoUrl}
-                  alt={friend.fullName}
-                  className="w-9 h-9 rounded-xl object-cover border border-slate-200 dark:border-slate-700"
-                />
-                <div className="min-w-0">
-                  <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
-                    {friend.fullName}
-                  </p>
-                  <p className="text-[10px] text-slate-500 truncate">
-                    {friend.bio}
-                  </p>
-                </div>
-              </div>
-
-              <button
-                onClick={() => onNavigate('friends')}
-                className="px-2.5 py-1 bg-blue-50 dark:bg-blue-950/50 hover:bg-blue-600 hover:text-white text-blue-600 dark:text-blue-400 rounded-lg text-[11px] font-semibold transition-all shrink-0"
+              Browse Members
+            </button>
+          </div>
+        ) : (
+          <div className="space-y-2.5">
+            {visibleSuggestions.map((friend) => (
+              <div
+                key={friend.id}
+                className="flex items-center justify-between gap-2 p-2 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors"
               >
-                Add
-              </button>
-            </div>
-          ))}
-        </div>
+                <div
+                  onClick={() => {
+                    setViewingUserId(friend.id);
+                    onNavigate('profile');
+                  }}
+                  className="flex items-center gap-2.5 min-w-0 cursor-pointer"
+                >
+                  <img
+                    src={friend.avatarUrl || APP_CONFIG.logoUrl}
+                    alt={friend.fullName}
+                    className="w-9 h-9 rounded-xl object-cover border border-slate-200 dark:border-slate-700"
+                  />
+                  <div className="min-w-0">
+                    <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                      {friend.fullName}
+                    </p>
+                    <p className="text-[10px] text-slate-500 truncate">
+                      {friend.bio || friend.address || 'JIT Member'}
+                    </p>
+                  </div>
+                </div>
+
+                <button
+                  onClick={() => onNavigate('friends')}
+                  className="px-2.5 py-1 bg-blue-50 dark:bg-blue-950/50 hover:bg-blue-600 hover:text-white text-blue-600 dark:text-blue-400 rounded-lg text-[11px] font-semibold transition-all shrink-0"
+                >
+                  Add
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Quick Play 6 Games Shortcut */}
