@@ -360,7 +360,7 @@ export const SpinWheelGame: React.FC<SpinWheelGameProps> = ({
       if (botSpinLockRef.current === spinLockKey) return;
       botSpinLockRef.current = spinLockKey;
       executeSpinForActor(p2Id, true);
-    }, 1200);
+    }, 1000);
     return () => window.clearTimeout(timer);
   }, [
     activePlayers,

@@ -2130,11 +2130,27 @@ export function buildUnifiedBoardAndMoveFields(
   const extractedDice =
     explicitDiceRoll !== undefined
       ? explicitDiceRoll
+      : typeof safeObj.diceValue === 'number'
+      ? safeObj.diceValue
       : typeof safeObj.dice === 'number'
       ? safeObj.dice
       : typeof safeObj.diceRoll === 'number'
       ? safeObj.diceRoll
       : null;
+
+  const rawPieces =
+    safeObj.tokens !== undefined
+      ? safeObj.tokens
+      : safeObj.board !== undefined
+      ? safeObj.board
+      : safeObj.coins !== undefined
+      ? safeObj.coins
+      : safeObj.positions !== undefined
+      ? safeObj.positions
+      : safeObj.playerPositions !== undefined
+      ? safeObj.playerPositions
+      : null;
+  const extractedPieces = rawPieces !== null ? toFirestoreSafeValue(rawPieces, false) : null;
 
   const lastMove: RoomLastMove = {
     action: String(moveAction || 'STATE_SYNC').slice(0, 40),
@@ -2150,6 +2166,8 @@ export function buildUnifiedBoardAndMoveFields(
     boardState: firestoreMap,
     gameState: firestoreMap,
     diceRoll: extractedDice,
+    diceValue: extractedDice,
+    pieces: extractedPieces,
     lastMove,
   };
 }
@@ -2281,11 +2299,19 @@ function parseRoomSnapshotData(data: Record<string, any>): MultiplayerRoom {
       ? data.player2AuthUid
       : players[1]?.authUid || null;
   const resolvedDiceRoll =
-    typeof data.diceRoll === 'number'
+    typeof data.diceValue === 'number'
+      ? data.diceValue
+      : typeof data.diceRoll === 'number'
       ? data.diceRoll
+      : typeof gameState?.diceValue === 'number'
+      ? gameState.diceValue
       : typeof gameState?.dice === 'number'
       ? gameState.dice
       : null;
+  const resolvedPieces =
+    data.pieces !== undefined && data.pieces !== null
+      ? fromFirestoreSafeValue(data.pieces)
+      : gameState?.tokens || gameState?.board || gameState?.coins || gameState?.positions || gameState?.playerPositions || null;
   const resolvedLastMove: RoomLastMove | null =
     data.lastMove && typeof data.lastMove === 'object'
       ? (data.lastMove as RoomLastMove)
@@ -2323,7 +2349,7 @@ function parseRoomSnapshotData(data: Record<string, any>): MultiplayerRoom {
   const resolvedHostId = String(data.hostId || resolvedPlayer1Id || '');
   const resolvedGuestId = String(data.guestId || resolvedPlayer2Id || '');
   const resolvedTurnUserId = String(
-    data.currentTurn || data.currentTurnUserId || resolvedHostId || resolvedPlayer1Id || ''
+    data.turnUid || data.currentTurn || data.currentTurnUserId || resolvedHostId || resolvedPlayer1Id || ''
   );
   const resolvedScores: Record<string, number> | undefined =
     data.scores && typeof data.scores === 'object'
@@ -2353,7 +2379,9 @@ function parseRoomSnapshotData(data: Record<string, any>): MultiplayerRoom {
       ? data.turnIndex
       : resolveTurnIndexFromUid(resolvedSeats, resolvedTurnUserId);
   const resolvedTurnStartedAt =
-    typeof data.turnTimestamp === 'number' && Number.isFinite(data.turnTimestamp)
+    typeof data.lastMoveAt === 'number' && Number.isFinite(data.lastMoveAt)
+      ? data.lastMoveAt
+      : typeof data.turnTimestamp === 'number' && Number.isFinite(data.turnTimestamp)
       ? data.turnTimestamp
       : typeof data.turnStartedAt === 'number' && Number.isFinite(data.turnStartedAt)
       ? data.turnStartedAt
@@ -2408,15 +2436,19 @@ function parseRoomSnapshotData(data: Record<string, any>): MultiplayerRoom {
         : null,
     currentTurn: resolvedTurnUserId,
     currentTurnUserId: resolvedTurnUserId,
+    turnUid: resolvedTurnUserId,
     turnIndex: resolvedTurnIndex,
     currentTurnIndex: resolvedTurnIndex,
     turnStartedAt: resolvedTurnStartedAt,
     turnTimestamp: resolvedTurnStartedAt,
+    lastMoveAt: resolvedTurnStartedAt,
     scores: resolvedScores,
     winnerId: resolvedWinnerUid,
     winnerUid: resolvedWinnerUid,
     isDraw: Boolean(data.isDraw),
     diceRoll: resolvedDiceRoll,
+    diceValue: resolvedDiceRoll,
+    pieces: resolvedPieces,
     lastMove: resolvedLastMove,
     messages,
     callState: null,
@@ -2783,10 +2815,12 @@ export async function createFirestoreGameRoom(
       moveAction: 'ROOM_CREATED',
       currentTurn: hostPlayer.id,
       currentTurnUserId: hostPlayer.id,
+      turnUid: hostPlayer.id,
       turnIndex: 0,
       currentTurnIndex: 0,
       turnStartedAt: nowCreatedMs,
       turnTimestamp: nowCreatedMs,
+      lastMoveAt: nowCreatedMs,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
       lastUpdated: serverTimestamp(),
@@ -3063,10 +3097,12 @@ export async function joinFirestoreGameRoom(
               moveAction: 'GAME_START',
               currentTurn: firstTurnId,
               currentTurnUserId: firstTurnId,
+              turnUid: firstTurnId,
               turnIndex: 0,
               currentTurnIndex: 0,
               turnStartedAt: joinNowMs,
               turnTimestamp: joinNowMs,
+              lastMoveAt: joinNowMs,
             }
           : {}),
         lastUpdated: serverTimestamp(),
@@ -3823,6 +3859,8 @@ export async function tryAtomicallyJoinWaitingRoom(
       moveAction: 'GAME_START',
       currentTurn: joinedPlayer1Id,
       currentTurnUserId: joinedPlayer1Id,
+      turnUid: joinedPlayer1Id,
+      lastMoveAt: Date.now(),
       lastUpdated: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
@@ -4379,10 +4417,12 @@ export async function activateDemoOpponentInRoom(
       moveAction: 'GAME_START',
       currentTurn: joinedPlayer1Id,
       currentTurnUserId: joinedPlayer1Id,
+      turnUid: joinedPlayer1Id,
       turnIndex: 0,
       currentTurnIndex: 0,
       turnStartedAt: botStartMs,
       turnTimestamp: botStartMs,
+      lastMoveAt: botStartMs,
       lastUpdated: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
@@ -4426,9 +4466,13 @@ export async function activateDemoOpponentInRoom(
       gameState: nextGameState,
       ...(initialTankMatch ? { tankBattle: initialTankMatch, tankMatch: initialTankMatch } : {}),
         diceRoll: unifiedStart.diceRoll,
+        diceValue: unifiedStart.diceValue,
+        pieces: unifiedStart.pieces,
         lastMove: unifiedStart.lastMove,
         currentTurn: joinedPlayer1Id,
         currentTurnUserId: joinedPlayer1Id,
+        turnUid: joinedPlayer1Id,
+        lastMoveAt: botStartMs,
       };
     });
   } catch (err: any) {
@@ -4631,33 +4675,32 @@ export function buildInitialTankMatchState(
   roomPlayers?: RoomPlayer[]
 ): TankBattleSyncedState {
   const nowMs = Date.now();
-  // Open South Base spawns side-by-side inside the 800x520 starting camera viewport
-  const southSpawns = [
-    { x: 720, y: 1090 },
-    { x: 880, y: 1090 },
-    { x: 600, y: 1090 },
-    { x: 1000, y: 1090 },
+  // Assign seat P1 -> SOUTH BASE (y = 1120, Cyan) and seat P2 -> NORTH BASE (y = 80, Gold)
+  const seatSpawns = [
+    { x: 800, y: 1120, angle: -Math.PI / 2, color: '#06B6D4' },
+    { x: 800, y: 80, angle: Math.PI / 2, color: '#F59E0B' },
+    { x: 640, y: 1120, angle: -Math.PI / 2, color: '#10B981' },
+    { x: 960, y: 80, angle: Math.PI / 2, color: '#A855F7' },
   ];
-  const colors = ['#06B6D4', '#10B981', '#F59E0B', '#A855F7'];
   const seededPlayers: Record<string, any> = {};
   if (Array.isArray(roomPlayers)) {
     roomPlayers.forEach((rp, idx) => {
       if (!rp?.id) return;
       const key = normalizeTankPlayerKey(rp.id);
-      const sp = southSpawns[idx % southSpawns.length];
+      const sp = seatSpawns[idx % seatSpawns.length];
       seededPlayers[key] = {
         id: rp.id,
         uid: rp.id,
         name: rp.name || `Player ${idx + 1}`,
-        color: colors[idx % colors.length],
+        color: sp.color,
         isBot: false,
         team: 'south',
         x: sp.x,
         y: sp.y,
         vx: 0,
         vy: 0,
-        angle: -Math.PI / 2,
-        turretAngle: -Math.PI / 2,
+        angle: sp.angle,
+        turretAngle: sp.angle,
         hp: 100,
         maxHp: 100,
         alive: true,
@@ -4741,21 +4784,37 @@ export async function startFirestoreGameRoom(
       isDraw: false,
       currentTurn: turnId,
       currentTurnUserId: turnId,
+      turnUid: turnId,
       turnIndex: 0,
       currentTurnIndex: 0,
       turnStartedAt: startNowMs,
       turnTimestamp: startNowMs,
+      lastMoveAt: startNowMs,
       moveAction: 'GAME_START',
       lastUpdated: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
     if (gameId === 'tank_battle' && initialTankState) {
-      await resetTankLiveRoomState(
-        cleanCode,
-        startId,
-        Number(initialTankState.countdownStartedAt || Date.now()),
-        (initialTankState.bots as Record<string, any>) || {}
-      );
+      await Promise.all([
+        resetTankLiveRoomState(
+          cleanCode,
+          startId,
+          Number(initialTankState.countdownStartedAt || Date.now()),
+          (initialTankState.bots as Record<string, any>) || {}
+        ),
+        resetActiveTankBattleRoomState(
+          cleanCode,
+          startId,
+          Number(initialTankState.countdownStartedAt || Date.now()),
+          (initialTankState.bots as Record<string, any>) || {}
+        ),
+        resetTankMatchV3RoomState(
+          cleanCode,
+          startId,
+          Number(initialTankState.countdownStartedAt || Date.now()),
+          (initialTankState.bots as Record<string, any>) || {}
+        ),
+      ]);
     }
   } catch (err: any) {
     if (err?.code === 'permission-denied') {
@@ -4830,12 +4889,14 @@ export async function pushFirestoreGameMove(
         currentTurnIndex: nextTurnIndex,
         turnStartedAt: nowMs,
         turnTimestamp: nowMs,
+        lastMoveAt: nowMs,
         ...(resolvedScores ? { scores: resolvedScores } : {}),
         ...(resolvedWinnerId !== undefined ? { winnerId: resolvedWinnerId, winnerUid: resolvedWinnerId } : {}),
         ...(resolvedIsDraw !== undefined ? { isDraw: resolvedIsDraw } : {}),
         moveAction: String(moveAction).slice(0, 40),
         currentTurn: turnId,
         currentTurnUserId: turnId,
+        turnUid: turnId,
         status: normalizedStatus,
         lastUpdated: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -4955,9 +5016,11 @@ export async function skipMultiplayerTurnOnTimeoutFirestore(
         currentTurnIndex: nextIdx,
         turnStartedAt: nowMs,
         turnTimestamp: nowMs,
+        lastMoveAt: nowMs,
         moveAction,
         currentTurn: nextSeat.uid,
         currentTurnUserId: nextSeat.uid,
+        turnUid: nextSeat.uid,
         lastUpdated: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -5903,10 +5966,12 @@ export async function rematchFirestoreGameRoom(
       moveAction: 'REMATCH',
       currentTurn: turnId,
       currentTurnUserId: turnId,
+      turnUid: turnId,
       turnIndex: 0,
       currentTurnIndex: 0,
       turnStartedAt: rematchNowMs,
       turnTimestamp: rematchNowMs,
+      lastMoveAt: rematchNowMs,
       lastUpdated: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });

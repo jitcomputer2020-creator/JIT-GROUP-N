@@ -523,6 +523,26 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
   const [quizSource, setQuizSource] = useState<'ai' | 'curated-70-30'>('curated-70-30');
   const [quizLoadingAi, setQuizLoadingAi] = useState(false);
   const seenQuizPromptsRef = useRef<string[]>([]);
+  const quizStateRef = useRef({
+    questions: quizQuestions,
+    index: quizIndex,
+    score: quizScore,
+    multiplayerScores: quizMultiplayerScores,
+    answersByQ: quizAnswersByQ,
+    finished: quizFinished,
+    seed: quizSeed,
+    source: quizSource,
+  });
+  quizStateRef.current = {
+    questions: quizQuestions,
+    index: quizIndex,
+    score: quizScore,
+    multiplayerScores: quizMultiplayerScores,
+    answersByQ: quizAnswersByQ,
+    finished: quizFinished,
+    seed: quizSeed,
+    source: quizSource,
+  };
 
   // --------------------------------------------------------------------------
   // GAME 4: CHESS STATE
@@ -550,6 +570,20 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
   const [chessMoveLog, setChessMoveLog] = useState<string[]>([
     'Match initialized. White to move first.',
   ]);
+  const chessStateRef = useRef({
+    board: chessBoard,
+    turn: chessTurn,
+    winner: chessWinner,
+    capturedPieces: chessCapturedPieces,
+    moveLog: chessMoveLog,
+  });
+  chessStateRef.current = {
+    board: chessBoard,
+    turn: chessTurn,
+    winner: chessWinner,
+    capturedPieces: chessCapturedPieces,
+    moveLog: chessMoveLog,
+  };
 
   const validChessMoves = useMemo<ChessMove[]>(() => {
     if (!selectedSquare || chessStatus === 'checkmate' || chessStatus === 'stalemate') return [];
@@ -973,7 +1007,11 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
         // Handled directly via Firestore onSnapshot inside TicTacToeGame.tsx
         return;
       } else if (moveAction === 'LUDO_MOVE') {
-        const nextTokens = Array.isArray(gameState.tokens) ? gameState.tokens : ludoStateRef.current.tokens;
+        const nextTokens = Array.isArray(gameState.tokens)
+          ? gameState.tokens
+          : Array.isArray(gameState.pieces)
+          ? gameState.pieces
+          : ludoStateRef.current.tokens;
         const nextTurn = (typeof gameState.turn === 'number' ? gameState.turn : 0) as 0 | 1 | 2 | 3;
         const nextDice =
           typeof gameState.diceValue === 'number'
@@ -1027,6 +1065,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
       } else if (moveAction === 'CHESS_MOVE') {
         setSelectedSquare(null);
         if (Array.isArray(gameState.board)) setChessBoard(gameState.board);
+        else if (Array.isArray(gameState.pieces)) setChessBoard(gameState.pieces);
         if (gameState.turn) setChessTurn(gameState.turn);
         if (Array.isArray(gameState.log)) setChessMoveLog(gameState.log);
         if (gameState.status) setChessStatus(gameState.status);
@@ -1050,7 +1089,13 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
           });
         }
       } else if (moveAction === 'SL_MOVE') {
-        const nextPos = gameState.playerPositions || gameState.positions || slStateRef.current.positions;
+        const nextPos =
+          gameState.playerPositions ||
+          gameState.positions ||
+          (gameState.pieces && typeof gameState.pieces === 'object' && !Array.isArray(gameState.pieces)
+            ? gameState.pieces
+            : null) ||
+          slStateRef.current.positions;
         const nextSlTurn = (gameState.turn || 'p1') as 'p1' | 'p2';
         const nextFinished = Boolean(gameState.finished);
         const nextDiceVal =
@@ -1314,12 +1359,12 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
           prevRoomStartedRef.current = isRoomActive;
 
           if (isRoomActive) {
-            clearAiTimers();
             setWaiting(false);
             setGameStarted(true);
             setIsMatchmakingOpen(false);
             setIsModeSelectOpen(false);
             if (!wasStartedBefore) {
+              clearAiTimers();
               setIsLobbyOpen(false);
             }
           } else {
@@ -1686,8 +1731,8 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
     isRoomMatchStarted,
   ]);
 
-  // Single-source-of-truth turn reconciliation: keep Ludo, Chess, and Snake & Ladder local turns
-  // aligned with `currentRoom.currentTurn` (prevents banner/control divergence after timeout skips or reconnects).
+  // Single-source-of-truth turn reconciliation: keep Ludo, Chess, and Snake & Ladder local turns,
+  // diceValue, and pieces aligned with `currentRoom` on every Firestore snapshot.
   useEffect(() => {
     if (
       gameMode === 'ai' ||
@@ -1705,6 +1750,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
         ? currentRoom.turnIndex
         : 0;
     const roomTurnId =
+      currentRoom.turnUid ||
       currentRoom.currentTurn ||
       currentRoom.currentTurnUserId ||
       seats[idxFromRoom]?.uid ||
@@ -1714,9 +1760,45 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
     if (!roomTurnId) return;
 
     const p2Id = currentRoom.guestId || currentRoom.players[1]?.id || currentRoom.player2Id || '';
+    const syncedBoard = currentRoom.boardState || currentRoom.gameState;
+    const roomDiceVal =
+      typeof currentRoom.diceValue === 'number'
+        ? currentRoom.diceValue
+        : typeof currentRoom.diceRoll === 'number'
+        ? currentRoom.diceRoll
+        : typeof syncedBoard?.diceValue === 'number'
+        ? syncedBoard.diceValue
+        : typeof syncedBoard?.dice === 'number'
+        ? syncedBoard.dice
+        : undefined;
+    const isRemoteActor = Boolean(
+      currentRoom.lastMove?.byPlayerId &&
+        !isSameUserId(currentRoom.lastMove.byPlayerId, activePlayer.id)
+    );
 
     if (selectedGame === 'snake_ladder' && !slFinished) {
       const expectedSlTurn: 'p1' | 'p2' = p2Id && isSameUserId(roomTurnId, p2Id) ? 'p2' : 'p1';
+      const roomSlPieces =
+        syncedBoard?.playerPositions ||
+        syncedBoard?.positions ||
+        (currentRoom.pieces &&
+        typeof currentRoom.pieces === 'object' &&
+        !Array.isArray(currentRoom.pieces)
+          ? (currentRoom.pieces as { p1?: number; p2?: number })
+          : null);
+      if (isRemoteActor && roomSlPieces && typeof roomSlPieces.p1 === 'number' && typeof roomSlPieces.p2 === 'number') {
+        const nextSlPos = { p1: roomSlPieces.p1, p2: roomSlPieces.p2 };
+        if (
+          nextSlPos.p1 !== slStateRef.current.positions.p1 ||
+          nextSlPos.p2 !== slStateRef.current.positions.p2
+        ) {
+          slStateRef.current = { ...slStateRef.current, positions: nextSlPos };
+          setSlPositions(nextSlPos);
+        }
+      }
+      if (isRemoteActor && typeof roomDiceVal === 'number' && roomDiceVal !== slDice) {
+        setSlDice(roomDiceVal);
+      }
       if (slStateRef.current.turn !== expectedSlTurn) {
         slStateRef.current = { ...slStateRef.current, turn: expectedSlTurn };
         setSlTurn(expectedSlTurn);
@@ -1725,6 +1807,14 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
     } else if (selectedGame === 'chess' && !chessWinner) {
       const expectedChessTurn: 'white' | 'black' =
         p2Id && isSameUserId(roomTurnId, p2Id) ? 'black' : 'white';
+      const roomChessBoard = Array.isArray(syncedBoard?.board)
+        ? syncedBoard.board
+        : Array.isArray(currentRoom.pieces)
+        ? currentRoom.pieces
+        : null;
+      if (isRemoteActor && Array.isArray(roomChessBoard)) {
+        setChessBoard(roomChessBoard);
+      }
       if (chessTurn !== expectedChessTurn) {
         setSelectedSquare(null);
         setChessTurn(expectedChessTurn);
@@ -1738,6 +1828,19 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
         const seatIdx =
           playerIdx >= 0 ? playerIdx : resolveTurnIndexFromUid(seats, roomTurnId);
         expectedLudoSeat = ((Math.max(0, seatIdx) % 4) as 0 | 1 | 2 | 3);
+      }
+      const roomLudoTokens = Array.isArray(syncedBoard?.tokens)
+        ? syncedBoard.tokens
+        : Array.isArray(currentRoom.pieces)
+        ? currentRoom.pieces
+        : null;
+      if (isRemoteActor && Array.isArray(roomLudoTokens)) {
+        ludoStateRef.current = { ...ludoStateRef.current, tokens: roomLudoTokens };
+        setLudoTokens(roomLudoTokens);
+      }
+      if (isRemoteActor && typeof roomDiceVal === 'number' && roomDiceVal !== ludoStateRef.current.dice) {
+        ludoStateRef.current = { ...ludoStateRef.current, dice: roomDiceVal };
+        setLudoDice(roomDiceVal);
       }
       if (ludoStateRef.current.turn !== expectedLudoSeat) {
         ludoStateRef.current = {
@@ -1753,6 +1856,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
       }
     }
   }, [
+    activePlayer.id,
     chessTurn,
     chessWinner,
     currentRoom,
@@ -1761,6 +1865,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
     ludoPhase,
     ludoWinner,
     selectedGame,
+    slDice,
     slFinished,
   ]);
 
@@ -2703,7 +2808,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
         if (followingTurn !== 0) {
           scheduleNextLudoAI(followingTurn, updated, nextLog, nextSixesVal);
         }
-      }, 1200);
+      }, 1000);
     },
     [aiDifficulty, registerAiTimer, triggerGameAward]
   );
@@ -3538,7 +3643,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
           setChessMoveLog(aiLog);
         }
         setChessAiThinking(false);
-      }, 1200);
+      }, 1000);
     }
   };
 
@@ -3716,7 +3821,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
             if (gameModeRef.current === 'ai' && !currentRoomRef.current) {
               executeSnakeLadderRoll('p2', updatedPos);
             }
-          }, 1200);
+          }, 1000);
         }
       }, 450);
     },
@@ -3731,72 +3836,101 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
     ]
   );
 
-  // Automated 1.2-second Smart AI Bot Turn Execution for Bot Match rooms (`seats[turnIndex].isBot`)
+  // Automated 1000ms Smart AI Bot Turn Execution for Bot Match rooms (`seats[turnIndex].isBot`)
+  const botRoomCode = currentRoom?.roomCode || '';
+  const botRoomStatus = currentRoom?.status || '';
+  const botRoomStarted = isRoomMatchStarted(currentRoom);
+  const botRoomHostId =
+    currentRoom?.hostId || currentRoom?.players[0]?.id || currentRoom?.player1Id || '';
+  const botRoomGuestId =
+    currentRoom?.guestId || currentRoom?.players[1]?.id || currentRoom?.player2Id || '';
+  const botRoomTurnId =
+    currentRoom?.turnUid || currentRoom?.currentTurn || currentRoom?.currentTurnUserId || '';
+  const botRoomMoveId = currentRoom?.lastMove?.moveId || '';
+  const botRoomTurnIndex =
+    typeof currentRoom?.currentTurnIndex === 'number'
+      ? currentRoom.currentTurnIndex
+      : typeof currentRoom?.turnIndex === 'number'
+      ? currentRoom.turnIndex
+      : 0;
+  const botRoomSeats =
+    currentRoom?.seats && currentRoom.seats.length > 0 ? currentRoom.seats : [];
+  const botActiveTurnSeatIdx = resolveTurnIndexFromUid(botRoomSeats, botRoomTurnId);
+  const botActiveTurnSeat = botRoomSeats[botActiveTurnSeatIdx];
+  const isBotTurnActive = Boolean(
+    botRoomTurnId &&
+      (botActiveTurnSeat
+        ? botActiveTurnSeat.isBot || isBotPlayerId(botActiveTurnSeat.uid)
+        : isBotPlayerId(botRoomTurnId))
+  );
+  const botActorName =
+    botActiveTurnSeat?.name || currentRoom?.players[1]?.name || 'Smart AI Bot';
+
   useEffect(() => {
-    const room = currentRoom;
-    if (!room || room.status === 'finished' || !isRoomMatchStarted(room)) {
+    if (!botRoomCode || botRoomStatus === 'finished' || !botRoomStarted) {
       return;
     }
-    const p1Id = room.hostId || room.players[0]?.id || room.player1Id || '';
-    const p2Id = room.guestId || room.players[1]?.id || room.player2Id || '';
-    const roomTurnId = room.currentTurn || room.currentTurnUserId || '';
-    const seats = room.seats && room.seats.length > 0 ? room.seats : [];
-    const activeTurnSeatIdx = resolveTurnIndexFromUid(seats, roomTurnId);
-    const activeTurnSeat = seats[activeTurnSeatIdx];
-    const isBotTurn = Boolean(
-      roomTurnId &&
-        (activeTurnSeat
-          ? activeTurnSeat.isBot || isBotPlayerId(activeTurnSeat.uid)
-          : isBotPlayerId(roomTurnId))
-    );
-    if (!p1Id || !isSameUserId(p1Id, activePlayer.id) || !isBotTurn || !roomTurnId) {
+    if (!botRoomHostId || !isSameUserId(botRoomHostId, activePlayer.id) || !isBotTurnActive || !botRoomTurnId) {
       return;
     }
     if (selectedGame !== 'snake_ladder' && selectedGame !== 'ludo' && selectedGame !== 'chess') {
       return;
     }
 
-    const turnLockKey = `${room.roomCode}:${selectedGame}:${roomTurnId}:${room.lastMove?.moveId || 'init'}:${room.turnTimestamp || room.turnStartedAt || 0}`;
+    const turnLockKey = `${botRoomCode}:${selectedGame}:${botRoomTurnId}:${botRoomMoveId || botRoomTurnIndex}`;
     if (botTurnLockRef.current === turnLockKey) {
       return;
     }
 
-    const botActorId = roomTurnId || p2Id;
-    const botName = activeTurnSeat?.name || room.players[1]?.name || 'Smart AI Bot';
+    const botActorId = botRoomTurnId || botRoomGuestId;
+    const p1Id = botRoomHostId;
     const timer = window.setTimeout(() => {
       const liveRoom = currentRoomRef.current;
-      const liveTurnId = liveRoom?.currentTurn || liveRoom?.currentTurnUserId || '';
+      const liveTurnId =
+        liveRoom?.turnUid || liveRoom?.currentTurn || liveRoom?.currentTurnUserId || '';
       if (
         !liveRoom ||
-        liveRoom.roomCode !== room.roomCode ||
+        liveRoom.roomCode !== botRoomCode ||
         liveRoom.status === 'finished' ||
-        !isSameUserId(liveTurnId, roomTurnId) ||
+        !isSameUserId(liveTurnId, botRoomTurnId) ||
         botTurnLockRef.current === turnLockKey
       ) {
         return;
       }
       botTurnLockRef.current = turnLockKey;
+      const liveBoard = liveRoom.boardState || liveRoom.gameState;
+      const liveSeats = liveRoom.seats && liveRoom.seats.length > 0 ? liveRoom.seats : [];
+      const liveSeatIdx = resolveTurnIndexFromUid(liveSeats, liveTurnId);
 
       if (selectedGame === 'snake_ladder') {
-        if (slStateRef.current.finished || slStateRef.current.turn !== 'p2') return;
-        const basePositions = slStateRef.current.positions;
+        const livePositions =
+          liveBoard?.playerPositions ||
+          liveBoard?.positions ||
+          (liveRoom.pieces &&
+          typeof liveRoom.pieces === 'object' &&
+          !Array.isArray(liveRoom.pieces)
+            ? (liveRoom.pieces as { p1: number; p2: number })
+            : null) ||
+          slStateRef.current.positions;
+        if (slStateRef.current.finished || liveBoard?.finished) return;
+        const basePositions = livePositions;
         const roll = Math.floor(Math.random() * 6) + 1;
         soundFx.playDice();
         setSlDice(roll);
         const startPos = basePositions.p2;
         let nextPos = startPos + roll;
-        let msg = `${botName} (Amber ⭐) rolled ${roll}: moved ${startPos} → ${nextPos}`;
+        let msg = `${botActorName} (Amber ⭐) rolled ${roll}: moved ${startPos} → ${nextPos}`;
         if (nextPos > 100) {
           nextPos = startPos;
-          msg = `${botName} rolled ${roll} — needs exact ${100 - startPos} to finish on 100!`;
+          msg = `${botActorName} rolled ${roll} — needs exact ${100 - startPos} to finish on 100!`;
         } else if (SL_LADDERS[nextPos]) {
           const to = SL_LADDERS[nextPos];
-          msg = `🪜 ${botName} rolled ${roll} → climbed ladder ${nextPos} to ${to}!`;
+          msg = `🪜 ${botActorName} rolled ${roll} → climbed ladder ${nextPos} to ${to}!`;
           nextPos = to;
           soundFx.playMove();
         } else if (SL_SNAKES[nextPos]) {
           const to = SL_SNAKES[nextPos];
-          msg = `🐍 ${botName} rolled ${roll} → snake bite at ${nextPos}! Slid to ${to}.`;
+          msg = `🐍 ${botActorName} rolled ${roll} → snake bite at ${nextPos}! Slid to ${to}.`;
           nextPos = to;
           soundFx.playError();
         } else {
@@ -3812,14 +3946,14 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
         if (nextPos === 100) {
           slStateRef.current = { positions: updatedPos, turn: 'p2', finished: true };
           setSlFinished(true);
-          setSlMessage(`🏁 ${botName} reached Square 100 first! +10 Participation Points`);
+          setSlMessage(`🏁 ${botActorName} reached Square 100 first! +10 Participation Points`);
           triggerGameAward('snake_ladder', {
             gameId: 'snake_ladder',
             gameName: 'Snake & Ladder',
             mode: gameModeRef.current,
             outcome: 'loss',
             pointsEarned: 10,
-            scoreSummary: `${botName} finished first`,
+            scoreSummary: `${botActorName} finished first`,
           });
           broadcastRoomMove(
             'SL_MOVE',
@@ -3877,28 +4011,42 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
 
       if (selectedGame === 'ludo') {
         const cur = ludoStateRef.current;
+        const activeTokens = Array.isArray(liveBoard?.tokens)
+          ? liveBoard.tokens
+          : Array.isArray(liveRoom.pieces)
+          ? liveRoom.pieces
+          : cur.tokens;
+        const activeLog = Array.isArray(liveBoard?.log) ? liveBoard.log : cur.log;
+        const activeSixes =
+          typeof liveBoard?.consecutiveSixes === 'number'
+            ? liveBoard.consecutiveSixes
+            : cur.consecutiveSixes;
         const seatCount = Math.max(2, liveRoom.players.length);
         const botSeat: 0 | 1 | 2 | 3 =
-          seatCount <= 2 ? 2 : ((Math.max(1, activeTurnSeatIdx) % 4) as 0 | 1 | 2 | 3);
-        if (cur.winner !== null || cur.turn !== botSeat) return;
+          seatCount <= 2 ? 2 : ((Math.max(1, liveSeatIdx) % 4) as 0 | 1 | 2 | 3);
+        const liveWinner = liveBoard?.winner !== undefined ? liveBoard.winner : cur.winner;
+        if (liveWinner !== null && liveWinner !== undefined) return;
         const roll = Math.floor(Math.random() * 6) + 1;
         soundFx.playDice();
         setLudoDice(roll);
         const color = LUDO_COLORS[botSeat];
-        const newSixes = roll === 6 ? cur.consecutiveSixes + 1 : 0;
+        const newSixes = roll === 6 ? activeSixes + 1 : 0;
 
-        const nextHumanOrBotIdx = seatCount <= 2 ? 0 : (activeTurnSeatIdx + 1) % seatCount;
+        const nextHumanOrBotIdx = seatCount <= 2 ? 0 : (liveSeatIdx + 1) % seatCount;
         const nextSeatUid =
           seatCount <= 2
             ? p1Id
-            : liveRoom.players[nextHumanOrBotIdx]?.id || seats[nextHumanOrBotIdx]?.uid || p1Id;
+            : liveRoom.players[nextHumanOrBotIdx]?.id || liveSeats[nextHumanOrBotIdx]?.uid || p1Id;
         const nextSeatLudo: 0 | 1 | 2 | 3 =
           seatCount <= 2 ? 0 : (nextHumanOrBotIdx as 0 | 1 | 2 | 3);
 
         if (newSixes >= 3) {
-          const skipLog = [`${botName} (${color.name}) rolled three 6s — turn forfeited!`, ...cur.log.slice(0, 4)];
+          const skipLog = [
+            `${botActorName} (${color.name}) rolled three 6s — turn forfeited!`,
+            ...activeLog.slice(0, 4),
+          ];
           ludoStateRef.current = {
-            tokens: cur.tokens,
+            tokens: activeTokens,
             turn: nextSeatLudo,
             dice: roll,
             phase: 'roll',
@@ -3915,7 +4063,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
           broadcastRoomMove(
             'LUDO_MOVE',
             {
-              tokens: cur.tokens,
+              tokens: activeTokens,
               turn: nextSeatLudo,
               dice: roll,
               diceValue: roll,
@@ -3935,11 +4083,14 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
           return;
         }
 
-        const tokenChoice = chooseLudoAIToken(cur.tokens, botSeat, roll, aiDifficulty);
+        const tokenChoice = chooseLudoAIToken(activeTokens, botSeat, roll, aiDifficulty);
         if (tokenChoice === null) {
-          const passLog = [`${botName} (${color.name}) rolled ${roll} (no legal move).`, ...cur.log.slice(0, 4)];
+          const passLog = [
+            `${botActorName} (${color.name}) rolled ${roll} (no legal move).`,
+            ...activeLog.slice(0, 4),
+          ];
           ludoStateRef.current = {
-            tokens: cur.tokens,
+            tokens: activeTokens,
             turn: nextSeatLudo,
             dice: roll,
             phase: 'roll',
@@ -3956,7 +4107,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
           broadcastRoomMove(
             'LUDO_MOVE',
             {
-              tokens: cur.tokens,
+              tokens: activeTokens,
               turn: nextSeatLudo,
               dice: roll,
               diceValue: roll,
@@ -3976,7 +4127,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
           return;
         }
 
-        const updated = cur.tokens.map((arr) => [...arr]);
+        const updated = activeTokens.map((arr: number[]) => [...arr]);
         const prevPos = updated[botSeat][tokenChoice];
         const nextPos = prevPos === -1 ? 0 : prevPos + roll;
         updated[botSeat][tokenChoice] = nextPos;
@@ -3986,7 +4137,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
         if (globalSq !== null && !LUDO_SAFE_GLOBAL_INDICES.has(globalSq)) {
           for (let opp = 0; opp < 4; opp++) {
             if (opp === botSeat) continue;
-            updated[opp].forEach((opPos, oIdx) => {
+            updated[opp].forEach((opPos: number, oIdx: number) => {
               if (ludoLocalToGlobal(opp, opPos) === globalSq) {
                 updated[opp][oIdx] = -1;
                 capturedName = LUDO_COLORS[opp].name;
@@ -3997,16 +4148,16 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
         }
         if (!capturedName) soundFx.playMove();
 
-        const hasWon = updated[botSeat].every((p) => p === 56);
+        const hasWon = updated[botSeat].every((p: number) => p === 56);
         const moveText =
           prevPos === -1
-            ? `${botName} rolled 6 → Token #${tokenChoice + 1} entered the board!`
+            ? `${botActorName} rolled 6 → Token #${tokenChoice + 1} entered the board!`
             : nextPos === 56
-            ? `${botName} Token #${tokenChoice + 1} reached Home! ★`
-            : `${botName} rolled ${roll} → Token #${tokenChoice + 1} to ${nextPos}/56${
+            ? `${botActorName} Token #${tokenChoice + 1} reached Home! ★`
+            : `${botActorName} rolled ${roll} → Token #${tokenChoice + 1} to ${nextPos}/56${
                 capturedName ? ` (Captured ${capturedName}!)` : ''
               }`;
-        const nextLog = [moveText, ...cur.log.slice(0, 4)];
+        const nextLog = [moveText, ...activeLog.slice(0, 4)];
         setLudoTokens(updated);
         setLudoLog(nextLog);
         setLudoLegalTokens([]);
@@ -4030,7 +4181,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
             mode: gameModeRef.current,
             outcome: 'loss',
             pointsEarned: 10,
-            scoreSummary: `${botName} won Ludo`,
+            scoreSummary: `${botActorName} won Ludo`,
           });
           broadcastRoomMove(
             'LUDO_MOVE',
@@ -4054,8 +4205,8 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
               bypassTurnGuard: true,
               actorIdOverride: botActorId,
               scores: {
-                [p1Id]: updated[0].filter((pos) => pos === 56).length,
-                [botActorId]: updated[botSeat].filter((pos) => pos === 56).length,
+                [p1Id]: updated[0].filter((pos: number) => pos === 56).length,
+                [botActorId]: updated[botSeat].filter((pos: number) => pos === 56).length,
               },
               winnerId: botActorId,
               isDraw: false,
@@ -4105,10 +4256,26 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
       }
 
       if (selectedGame === 'chess') {
-        if (chessWinner || chessTurn !== 'black') return;
-        const aiMove = getChessAIMove(chessBoard, aiDifficulty);
+        const curChess = chessStateRef.current;
+        const activeChessBoard = Array.isArray(liveBoard?.board)
+          ? liveBoard.board
+          : Array.isArray(liveRoom.pieces)
+          ? liveRoom.pieces
+          : curChess.board;
+        const activeChessWinner =
+          liveBoard?.winner !== undefined ? liveBoard.winner : curChess.winner;
+        const activeChessLog = Array.isArray(liveBoard?.log)
+          ? liveBoard.log
+          : curChess.moveLog;
+        const activeCaptured =
+          liveBoard?.capturedPieces && typeof liveBoard.capturedPieces === 'object'
+            ? liveBoard.capturedPieces
+            : curChess.capturedPieces;
+        if (activeChessWinner) return;
+
+        const aiMove = getChessAIMove(activeChessBoard, aiDifficulty);
         if (!aiMove) return;
-        const afterAiBoard = applyChessMoveToBoard(chessBoard, aiMove);
+        const afterAiBoard = applyChessMoveToBoard(activeChessBoard, aiMove);
         const aiNextStatus = getChessGameStatus(afterAiBoard, 'white');
         if (aiMove.captured) soundFx.playCapture();
         else soundFx.playMove();
@@ -4125,10 +4292,10 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
             ? ' ½ Stalemate'
             : '';
         const aiLog = [
-          `${botName}: ${aiMove.piece} ${files[fsc]}${8 - fsr} → ${files[ftc]}${8 - ftr}${
+          `${botActorName}: ${aiMove.piece} ${files[fsc]}${8 - fsr} → ${files[ftc]}${8 - ftr}${
             aiMove.captured ? ` x${aiMove.captured}` : ''
           }${aiTag}`,
-          ...chessMoveLog.slice(0, 4),
+          ...activeChessLog.slice(0, 4),
         ];
         const moveMeta = {
           from: aiMove.from,
@@ -4138,10 +4305,13 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
         };
         const nextCaptured = aiMove.captured
           ? {
-              white: chessCapturedPieces.white,
-              black: [...chessCapturedPieces.black, aiMove.captured],
+              white: Array.isArray(activeCaptured?.white) ? activeCaptured.white : [],
+              black: [
+                ...(Array.isArray(activeCaptured?.black) ? activeCaptured.black : []),
+                aiMove.captured,
+              ],
             }
-          : chessCapturedPieces;
+          : activeCaptured;
 
         let aiWinner: 'white' | 'black' | 'draw' | null = null;
         if (aiNextStatus === 'checkmate') {
@@ -4152,7 +4322,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
             mode: gameModeRef.current,
             outcome: 'loss',
             pointsEarned: 10,
-            scoreSummary: `Checkmated by ${botName}`,
+            scoreSummary: `Checkmated by ${botActorName}`,
           });
         } else if (aiNextStatus === 'stalemate') {
           aiWinner = 'draw';
@@ -4162,7 +4332,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
             mode: gameModeRef.current,
             outcome: 'draw',
             pointsEarned: 20,
-            scoreSummary: `Stalemate vs ${botName}`,
+            scoreSummary: `Stalemate vs ${botActorName}`,
           });
         }
 
@@ -4201,94 +4371,99 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
           }
         );
       }
-    }, 1200);
+    }, 1000);
 
     return () => window.clearTimeout(timer);
   }, [
     activePlayer.id,
     aiDifficulty,
+    botActorName,
+    botRoomCode,
+    botRoomGuestId,
+    botRoomHostId,
+    botRoomMoveId,
+    botRoomStarted,
+    botRoomStatus,
+    botRoomTurnId,
+    botRoomTurnIndex,
     broadcastRoomMove,
-    chessBoard,
-    chessCapturedPieces,
-    chessMoveLog,
-    chessTurn,
-    chessWinner,
-    currentRoom,
-    isRoomMatchStarted,
-    ludoPhase,
-    ludoTurn,
-    ludoWinner,
+    isBotTurnActive,
     selectedGame,
-    slFinished,
-    slTurn,
     triggerGameAward,
   ]);
 
-  // Automated 1.2-second Smart AI Bot Answer for Quiz Battle (`isBotMatch` / bot seat)
+  // Automated 1000ms Smart AI Bot Answer for Quiz Battle (`isBotMatch` / bot seat)
+  const quizIsBotOpponent = Boolean(
+    currentRoom?.seats?.some((s) => isSameUserId(s.uid, botRoomGuestId) && s.isBot) ||
+      isBotPlayerId(botRoomGuestId)
+  );
+  const quizIsBotRoomMatch = Boolean(currentRoom?.isBotMatch || quizIsBotOpponent);
+  const quizBotAlreadyAnswered = Boolean(
+    botRoomGuestId && (quizAnswersByQ[quizIndex] || {})[botRoomGuestId] !== undefined
+  );
+  const quizHasCurrentQ = Boolean(quizQuestions[quizIndex]);
+
   useEffect(() => {
-    const room = currentRoom;
     if (
       selectedGame !== 'quiz' ||
-      !room ||
+      !botRoomCode ||
       quizFinished ||
-      !isRoomMatchStarted(room)
+      !botRoomStarted ||
+      !quizIsBotRoomMatch ||
+      !botRoomHostId ||
+      !isSameUserId(botRoomHostId, activePlayer.id) ||
+      !quizIsBotOpponent ||
+      quizBotAlreadyAnswered ||
+      !quizHasCurrentQ
     ) {
       return;
     }
-    const p1Id = room.hostId || room.players[0]?.id || room.player1Id || '';
-    const p2Id = room.guestId || room.players[1]?.id || room.player2Id || '';
-    const isBotOpponent = Boolean(
-      room.seats?.some((s) => isSameUserId(s.uid, p2Id) && s.isBot) ||
-        isBotPlayerId(p2Id)
-    );
-    if ((!room.isBotMatch && !isBotOpponent) || !p1Id || !isSameUserId(p1Id, activePlayer.id) || !isBotOpponent) {
-      return;
-    }
-    const qAnswers = quizAnswersByQ[quizIndex] || {};
-    if (qAnswers[p2Id] !== undefined) {
-      return;
-    }
-    const currQ = quizQuestions[quizIndex];
-    if (!currQ) return;
+
     const qIdxAtBotRun = quizIndex;
-    const quizLockKey = `${room.roomCode}:${qIdxAtBotRun}:${p2Id}`;
+    const p1Id = botRoomHostId;
+    const p2Id = botRoomGuestId;
+    const quizLockKey = `${botRoomCode}:${qIdxAtBotRun}:${p2Id}`;
     if (quizBotLockRef.current === quizLockKey) {
       return;
     }
 
     const timer = window.setTimeout(() => {
+      const liveRoom = currentRoomRef.current;
+      const curQuiz = quizStateRef.current;
+      const currQ = curQuiz.questions[qIdxAtBotRun];
       if (
-        !currentRoomRef.current ||
-        currentRoomRef.current.roomCode !== room.roomCode ||
+        !liveRoom ||
+        liveRoom.roomCode !== botRoomCode ||
+        !currQ ||
         quizBotLockRef.current === quizLockKey
       ) {
         return;
       }
       quizBotLockRef.current = quizLockKey;
       const aiPick = getQuizAIMove(currQ.answer, currQ.options.length, aiDifficulty);
-      const prevBotScore = Number(quizMultiplayerScores[p2Id] ?? 0);
+      const prevBotScore = Number(curQuiz.multiplayerScores[p2Id] ?? 0);
       const nextBotScore = prevBotScore + (aiPick.choice === currQ.answer ? 105 : 0);
       const botMoveId = `${p2Id}_quiz_${qIdxAtBotRun}_${Date.now()}`;
 
-      void pushFirestoreQuizAnswer(room.roomCode, {
+      void pushFirestoreQuizAnswer(botRoomCode, {
         actorId: p2Id,
         questionIndex: qIdxAtBotRun,
         selectedOption: aiPick.choice,
         newPlayerScore: nextBotScore,
-        questions: quizQuestions,
-        source: quizSource,
-        questionSeed: quizSeed,
+        questions: curQuiz.questions,
+        source: curQuiz.source,
+        questionSeed: curQuiz.seed,
         moveId: botMoveId,
         moveSeq: qIdxAtBotRun + 1,
       }).then((txMerged) => {
-        if (!txMerged || !currentRoomRef.current || currentRoomRef.current.roomCode !== room.roomCode) {
+        if (!txMerged || !currentRoomRef.current || currentRoomRef.current.roomCode !== botRoomCode) {
           return;
         }
         if (txMerged.scores) setQuizMultiplayerScores(txMerged.scores);
         if (txMerged.answersByQ) setQuizAnswersByQ(txMerged.answersByQ);
         if (txMerged.finished) {
           setQuizFinished(true);
-          const myFinal = Number(txMerged.scores?.[p1Id] ?? quizScore);
+          const myFinal = Number(txMerged.scores?.[p1Id] ?? curQuiz.score);
           const botFinal = Number(txMerged.scores?.[p2Id] ?? nextBotScore);
           const wonMatch = myFinal >= botFinal;
           triggerGameAward('quiz', {
@@ -4310,22 +4485,22 @@ export const GamesView: React.FC<GamesViewProps> = ({ onNavigate }) => {
           });
         }
       });
-    }, 1200);
+    }, 1000);
 
     return () => window.clearTimeout(timer);
   }, [
     activePlayer.id,
     aiDifficulty,
-    currentRoom,
-    isRoomMatchStarted,
-    quizAnswersByQ,
+    botRoomCode,
+    botRoomGuestId,
+    botRoomHostId,
+    botRoomStarted,
+    quizBotAlreadyAnswered,
     quizFinished,
+    quizHasCurrentQ,
     quizIndex,
-    quizMultiplayerScores,
-    quizQuestions,
-    quizScore,
-    quizSeed,
-    quizSource,
+    quizIsBotOpponent,
+    quizIsBotRoomMatch,
     selectedGame,
     triggerGameAward,
   ]);

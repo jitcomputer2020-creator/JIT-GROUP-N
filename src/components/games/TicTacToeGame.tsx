@@ -222,7 +222,7 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
           const { host, guest } = extractParticipantsFromSnapshot(data);
           const nextBoard = extractBoardFromSnapshot(data.boardState, data.gameState);
           const nextTurn = String(
-            data.currentTurn || data.currentTurnUserId || host?.id || ''
+            data.turnUid || data.currentTurn || data.currentTurnUserId || host?.id || ''
           );
           const nextScores = extractScoresFromSnapshot(data, host?.id || '', guest?.id || '');
 
@@ -282,7 +282,8 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
     isMultiplayer && (!roomData || !hasGuestJoined || roomStatus === 'waiting')
   );
   const resolvedTurnUserId =
-    currentTurn || String(roomData?.currentTurn || roomData?.currentTurnUserId || p1Id || '');
+    currentTurn ||
+    String(roomData?.turnUid || roomData?.currentTurn || roomData?.currentTurnUserId || p1Id || '');
   const isMyMultiplayerTurn = Boolean(
     isMultiplayer &&
       roomData &&
@@ -427,6 +428,7 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
             currentTurnIndex: nextTurnIndex,
             turnStartedAt: botTimestamp,
             turnTimestamp: botTimestamp,
+            lastMoveAt: botTimestamp,
             boardState: {
               board: nextBoard,
               scores: nextPairScores,
@@ -443,6 +445,9 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
             }),
             currentTurn: nextTurn,
             currentTurnUserId: nextTurn,
+            turnUid: nextTurn,
+            diceValue: null,
+            pieces: nextBoard,
             scores: nextUserScores,
             winnerId: nextWinnerId,
             winnerUid: nextWinnerId,
@@ -470,7 +475,7 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
       } finally {
         isWritingRef.current = false;
       }
-    }, 1200);
+    }, 1000);
 
     return () => window.clearTimeout(timer);
   }, [
@@ -590,6 +595,7 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
               currentTurnIndex: nextTurnIndex,
               turnStartedAt: nowMs,
               turnTimestamp: nowMs,
+              lastMoveAt: nowMs,
               boardState: {
                 board: nextBoard,
                 scores: nextPairScores,
@@ -606,6 +612,9 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
               }),
               currentTurn: resolvedTurnAfterMove,
               currentTurnUserId: resolvedTurnAfterMove,
+              turnUid: resolvedTurnAfterMove,
+              diceValue: null,
+              pieces: nextBoard,
               scores: nextUserScores,
               winnerId: nextWinnerId,
               winnerUid: nextWinnerId,
@@ -712,7 +721,7 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
         }
         setAiIsXNext(true);
         setAiThinking(false);
-      }, 1200);
+      }, 1000);
     },
     [
       isMultiplayer,
@@ -788,6 +797,7 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
             currentTurnIndex: 0,
             turnStartedAt: nowMs,
             turnTimestamp: nowMs,
+            lastMoveAt: nowMs,
             boardState: {
               board: emptyBoard,
               scores,
@@ -804,6 +814,9 @@ export const TicTacToeGame: React.FC<TicTacToeGameProps> = ({
             }),
             currentTurn: firstTurn,
             currentTurnUserId: firstTurn,
+            turnUid: firstTurn,
+            diceValue: null,
+            pieces: emptyBoard,
             scores: preservedScores,
             winnerId: null,
             winnerUid: null,

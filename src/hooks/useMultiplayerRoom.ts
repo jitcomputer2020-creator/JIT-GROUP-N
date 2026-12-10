@@ -388,10 +388,12 @@ export function useMultiplayerRoom({
         seats,
         currentTurn: resolvedNextTurn,
         currentTurnUserId: resolvedNextTurn,
+        turnUid: resolvedNextTurn,
         turnIndex: nextTurnIndex,
         currentTurnIndex: nextTurnIndex,
         turnStartedAt: moveTimestamp,
         turnTimestamp: moveTimestamp,
+        lastMoveAt: moveTimestamp,
         ...(options?.scores ? { scores: options.scores } : {}),
         ...(options?.winnerId !== undefined
           ? { winnerId: options.winnerId, winnerUid: options.winnerId }
@@ -401,6 +403,8 @@ export function useMultiplayerRoom({
         gameState: stampedState,
         boardState: unified.boardState,
         diceRoll: unified.diceRoll,
+        diceValue: unified.diceValue,
+        pieces: unified.pieces,
         lastMove: unified.lastMove,
         lastUpdated: Date.now(),
       };

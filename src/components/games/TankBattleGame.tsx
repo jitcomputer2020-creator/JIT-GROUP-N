@@ -22,6 +22,8 @@ import {
   isSameUserId,
 } from '../../lib/firebase';
 import {
+  NORTH_SPAWN,
+  SOUTH_SPAWN,
   TankBotLiveEntry,
   TankLiveSyncStats,
   TankPlayerLiveEntry,
@@ -74,8 +76,8 @@ const ACTIVE_PLAYER_WINDOW_MS = 15000;
 const BULLET_RADIUS = 5;
 const BASE_COOLDOWN_MS = 420;
 const RAPID_COOLDOWN_MS = 190;
-const FLAG_POS = { x: 800, y: 110, radius: 64 };
-const PLAYER_COLORS = ['#06B6D4', '#F59E0B', '#10B981', '#A855F7'];
+const FLAG_POS = { x: 800, y: 165, radius: 44 };
+const PLAYER_COLORS = [SOUTH_SPAWN.color, NORTH_SPAWN.color, '#10B981', '#A855F7'];
 
 type TileType = 'E' | 'S' | 'B' | 'W' | 'P' | 'C';
 
@@ -135,8 +137,8 @@ function buildArenaGrid(): TileType[][] {
   setRect(14, 17, 15, 22, 'P');
   setRect(14, 32, 15, 34, 'P');
 
-  // North Base Flag Fortification
-  setRect(1, 16, 1, 23, 'S');
+  // North Base Flag Fortification (row 0 steel border leaves y=80 open for P2 North Base spawn)
+  setRect(0, 16, 0, 23, 'S');
   setRect(2, 16, 4, 16, 'B');
   setRect(2, 23, 4, 23, 'B');
   setRect(5, 17, 5, 18, 'B');
@@ -237,7 +239,16 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
   }, [myRole, currentRoom, activePlayerId]);
 
   const isBotSimOwner = !isMultiplayer || resolvedRole === 'P1';
-  const myPlayerKey = resolvedRole;
+  const myPlayerKey = useMemo(() => {
+    const rawUid = String(activePlayerId || resolvedRole).trim() || resolvedRole;
+    if (!isMultiplayer || !currentRoom) return rawUid;
+    const p1Id = currentRoom.player1Id || currentRoom.hostId || currentRoom.players[0]?.id || '';
+    const p2Id = currentRoom.player2Id || currentRoom.guestId || currentRoom.players[1]?.id || '';
+    if (p1Id && p2Id && isSameUserId(p1Id, p2Id)) {
+      return `${rawUid}_${resolvedRole}`;
+    }
+    return rawUid;
+  }, [activePlayerId, resolvedRole, isMultiplayer, currentRoom]);
 
   // HUD State (~10Hz)
   const [hudState, setHudState] = useState({
@@ -307,8 +318,10 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
     isSpectator: isWaitingSpectator,
     myRole: resolvedRole,
     myPlayerKey,
+    myUid: activePlayerId || myPlayerKey,
     myDisplayName: activePlayerName || 'Commander',
     expectedPlayersCount: isMultiplayer ? Math.max(2, currentRoom?.players.length || 2) : 1,
+    rosterPlayers: currentRoom?.players,
     sendDataChannel: onSendDataChannel,
     subscribeDataChannel: onSubscribeDataChannel,
     onFastSync,
@@ -382,6 +395,7 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
     currentRoom,
     activePlayerId,
     activePlayerName,
+    resolvedRole,
     myPlayerKey,
     isWaitingSpectator,
     isMultiplayer,
@@ -395,6 +409,7 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
     currentRoom,
     activePlayerId,
     activePlayerName,
+    resolvedRole,
     myPlayerKey,
     isWaitingSpectator,
     isMultiplayer,
@@ -450,6 +465,7 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
       currentRoom: room,
       activePlayerId: pid,
       activePlayerName: pname,
+      resolvedRole: seatRole,
       myPlayerKey: pKey,
       isMultiplayer: mp,
       isBotFilledRandom: botRandom,
@@ -487,25 +503,21 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
     matchActiveAtRef.current = syncedCountdownBase + 3000;
     lastPowerUpSpawnAtRef.current = syncedCountdownBase + 3000;
 
-    // Guaranteed side-by-side open South Base spawns: P1 on left (720), P2 on right (880)
-    let spawnX = 800;
-    let spawnY = 1090;
-    const seatIdx = pKey === 'P2' ? 1 : 0;
-    if (mp) {
-      spawnX = seatIdx === 0 ? 720 : 880;
-      spawnY = 1090;
-    }
+    // Assign P1 -> SOUTH BASE (y = ARENA_H - 80 = 1120, Cyan) and P2 -> NORTH BASE (y = 80, Gold)
+    const targetSpawn = mp && seatRole === 'P2' ? NORTH_SPAWN : SOUTH_SPAWN;
+    let spawnX: number = targetSpawn.x;
+    let spawnY: number = targetSpawn.y;
     if (tankCollidesMap(spawnX, spawnY)) {
-      spawnX = 800;
-      spawnY = 1090;
+      spawnX = SOUTH_SPAWN.x;
+      spawnY = SOUTH_SPAWN.y;
     }
 
-    const myColor = PLAYER_COLORS[seatIdx % PLAYER_COLORS.length];
+    const myColor = targetSpawn.color;
     const spawnShieldUntil = matchActiveAtRef.current + 3000;
 
     engine.setLocalPlayerState({
       playerKey: pKey,
-      uid: pid,
+      uid: pid || pKey,
       name: pname || 'Commander',
       color: myColor,
       team: 'south',
@@ -513,8 +525,8 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
       y: spawnY,
       vx: 0,
       vy: 0,
-      angle: -Math.PI / 2,
-      turretAngle: -Math.PI / 2,
+      angle: targetSpawn.angle,
+      turretAngle: targetSpawn.angle,
       hp: 100,
       maxHp: 100,
       isAlive: !spectator,
@@ -522,6 +534,10 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
       spawnProtectionUntil: spawnShieldUntil,
       updatedAt: nowMs,
     });
+
+    if (mp && room?.players && room.players.length > 0) {
+      engine.seedRosterPlayers(room.players, spawnShieldUntil);
+    }
 
     // Clear existing bots cleanly and populate 4 AI Bots across North lanes immediately
     Object.keys(engine.botsByKey).forEach((k) => {
@@ -900,60 +916,15 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
         p.renderAngle = p.renderAngle + angleDiff(p.renderAngle, p.targetAngle) * 0.35;
       }
 
-      // 3. AI Bots: Simulate on botAuthority (Solo or Seat 0) and interpolate symmetrically on both screens
+      // 3. AI Bots: Simulate on botAuthority (Solo or P1) targeting P1 & P2 equally by nearest distance
       const allBots = Object.values(botsByKey.current);
       if (!isCountingDown && !engine.finished && botAuthority) {
         const activeHumans = allPlayers.filter(
           (p) =>
             p.isAlive &&
             p.updatedAt > now - ACTIVE_PLAYER_WINDOW_MS &&
-            p.y <= 960 &&
             !(p.spawnProtectionUntil && now < p.spawnProtectionUntil)
         );
-
-        const maxHumanAttackers = diff === 'easy' ? 1 : 2;
-        const candidates: Array<{ botId: string; humanKey: string; dist: number }> = [];
-        for (const bot of allBots) {
-          if (!bot.isAlive || bot.team !== 'north') continue;
-          let minD = Infinity;
-          let closestKey = '';
-          for (const h of activeHumans) {
-            const d = Math.hypot(h.x - bot.x, h.y - bot.y);
-            if (d <= BOT_DETECT_RADIUS && (!isTileBush(h.x, h.y) || d < 140) && d < minD) {
-              minD = d;
-              closestKey = h.playerKey;
-            }
-          }
-          if (minD <= BOT_DETECT_RADIUS && closestKey) {
-            candidates.push({ botId: bot.id, humanKey: closestKey, dist: minD });
-          }
-        }
-        candidates.sort((a, b) => a.dist - b.dist);
-        const botTargetOverrides = new Map<string, string>();
-        const targetedHumanCounts = new Map<string, number>();
-        for (const cand of candidates) {
-          if (botTargetOverrides.size >= maxHumanAttackers) break;
-          // Prefer humans that aren't already targeted by another attacking bot when multiple humans are alive
-          let pickedHuman = cand.humanKey;
-          if (activeHumans.length > 1 && (targetedHumanCounts.get(pickedHuman) || 0) >= 1) {
-            const altHuman = activeHumans
-              .filter((h) => (targetedHumanCounts.get(h.playerKey) || 0) === 0)
-              .sort((a, b) => {
-                const bot = botsByKey.current[cand.botId];
-                if (!bot) return 0;
-                return Math.hypot(a.x - bot.x, a.y - bot.y) - Math.hypot(b.x - bot.x, b.y - bot.y);
-              })[0];
-            if (altHuman) {
-              const bot = botsByKey.current[cand.botId];
-              const altDist = bot ? Math.hypot(altHuman.x - bot.x, altHuman.y - bot.y) : Infinity;
-              if (altDist <= BOT_DETECT_RADIUS * 1.15) {
-                pickedHuman = altHuman.playerKey;
-              }
-            }
-          }
-          botTargetOverrides.set(cand.botId, pickedHuman);
-          targetedHumanCounts.set(pickedHuman, (targetedHumanCounts.get(pickedHuman) || 0) + 1);
-        }
 
         const spawnedBotShots: TankSyncedShot[] = [];
         for (const bot of allBots) {
@@ -965,18 +936,10 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
 
           const targets: Array<{ x: number; y: number }> = [];
           if (bot.team === 'north') {
-            const assignedHumanKey = botTargetOverrides.get(bot.id);
-            if (assignedHumanKey) {
-              const preferred = activeHumans.find((h) => h.playerKey === assignedHumanKey);
-              if (preferred) {
-                targets.push({ x: preferred.x, y: preferred.y });
-              }
-              for (const h of activeHumans) {
-                if (h.playerKey === assignedHumanKey) continue;
-                const d = Math.hypot(h.x - bot.x, h.y - bot.y);
-                if (d <= BOT_DETECT_RADIUS && (!isTileBush(h.x, h.y) || d < 140)) {
-                  targets.push({ x: h.x, y: h.y });
-                }
+            for (const h of activeHumans) {
+              const d = Math.hypot(h.x - bot.x, h.y - bot.y);
+              if (d <= BOT_DETECT_RADIUS && (!isTileBush(h.x, h.y) || d < 140)) {
+                targets.push({ x: h.x, y: h.y });
               }
             }
             for (const other of allBots) {
@@ -1627,18 +1590,31 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
         ctx.stroke();
       }
 
-      // South Base Landing Pad
-      ctx.fillStyle = 'rgba(37, 99, 235, 0.14)';
-      ctx.strokeStyle = 'rgba(96, 165, 250, 0.4)';
+      // North Base Landing Pad (P2 Gold Spawn at y=80)
+      ctx.fillStyle = 'rgba(245, 158, 11, 0.14)';
+      ctx.strokeStyle = 'rgba(251, 191, 36, 0.45)';
       ctx.lineWidth = 2;
       ctx.beginPath();
-      ctx.roundRect(680, 1030, 240, 120, 16);
+      ctx.roundRect(680, 44, 240, 74, 16);
       ctx.fill();
       ctx.stroke();
-      ctx.fillStyle = '#93C5FD';
-      ctx.font = 'bold 12px system-ui, sans-serif';
+      ctx.fillStyle = '#FCD34D';
+      ctx.font = 'bold 11px system-ui, sans-serif';
       ctx.textAlign = 'center';
-      ctx.fillText('SOUTH BASE', 800, 1142);
+      ctx.fillText('NORTH BASE (P2)', 800, 62);
+
+      // South Base Landing Pad (P1 Cyan Spawn at y=ARENA_H-80=1120)
+      ctx.fillStyle = 'rgba(6, 182, 212, 0.14)';
+      ctx.strokeStyle = 'rgba(34, 211, 238, 0.45)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.roundRect(680, 1068, 240, 104, 16);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#67E8F9';
+      ctx.font = 'bold 11px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('SOUTH BASE (P1)', 800, 1160);
 
       // North Base Flag Zone
       ctx.save();
@@ -1802,18 +1778,18 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
         );
       });
 
-      // Unconditionally render BOTH P1 (Cyan) and P2 (Gold/Yellow) whenever active within 15s
+      // Loop through Object.values(players) to draw EVERY active tank (P1 Cyan & P2 Gold)
       const activePlayersList: TankPlayerLiveEntry[] = Object.values(playersByKey.current).filter(
         (p) => (p.playerKey === pKey || p.updatedAt > now - ACTIVE_PLAYER_WINDOW_MS) && p.isAlive
       );
       activePlayersList.forEach((p) => {
         const isSelf = p.playerKey === pKey;
-        const isP1 = p.role === 'P1' || p.playerKey === 'P1';
+        const isP1 = p.role === 'P1';
         const drawX = isSelf ? p.x : p.renderX;
         const drawY = isSelf ? p.y : p.renderY;
         const drawAngle = isSelf ? p.turretAngle ?? p.angle : p.renderAngle;
-        const primaryColor = isP1 ? '#06B6D4' : '#F59E0B';
-        const accentColor = isP1 ? '#A5F3FC' : '#FDE047';
+        const primaryColor = isP1 ? SOUTH_SPAWN.color : NORTH_SPAWN.color;
+        const accentColor = isP1 ? SOUTH_SPAWN.accent : NORTH_SPAWN.accent;
         drawTankSprite(
           ctx,
           {
@@ -1898,9 +1874,11 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
             mmCtx.fillRect(br.minX * sx, 14 * TILE * sy, (br.maxX - br.minX) * sx, 2 * TILE * sy);
           });
 
-          // South Base pad indicator
-          mmCtx.fillStyle = 'rgba(59, 130, 246, 0.25)';
-          mmCtx.fillRect(680 * sx, 1030 * sy, 240 * sx, 120 * sy);
+          // North Base (Gold) & South Base (Cyan) indicators
+          mmCtx.fillStyle = 'rgba(245, 158, 11, 0.25)';
+          mmCtx.fillRect(680 * sx, 44 * sy, 240 * sx, 74 * sy);
+          mmCtx.fillStyle = 'rgba(6, 182, 212, 0.25)';
+          mmCtx.fillRect(680 * sx, 1068 * sy, 240 * sx, 104 * sy);
 
           // North Flag dot
           mmCtx.fillStyle = engine.flagUnlocked ? '#10B981' : '#EF4444';
@@ -1917,13 +1895,13 @@ export const TankBattleGame: React.FC<TankBattleGameProps> = ({
             mmCtx.fill();
           });
 
-          // Both P1 (Cyan) & P2 (Gold/Yellow) Player Dots on Minimap
+          // Both P1 (Cyan) & P2 (Gold) Player Dots on Minimap
           activePlayersList.forEach((p) => {
             const isSelf = p.playerKey === pKey;
-            const isP1 = p.role === 'P1' || p.playerKey === 'P1';
+            const isP1 = p.role === 'P1';
             const dotX = isSelf ? p.x : p.renderX;
             const dotY = isSelf ? p.y : p.renderY;
-            mmCtx.fillStyle = isP1 ? '#06B6D4' : '#F59E0B';
+            mmCtx.fillStyle = isP1 ? SOUTH_SPAWN.color : NORTH_SPAWN.color;
             mmCtx.beginPath();
             mmCtx.arc(dotX * sx, dotY * sy, isSelf ? 4.3 : 3.9, 0, Math.PI * 2);
             mmCtx.fill();

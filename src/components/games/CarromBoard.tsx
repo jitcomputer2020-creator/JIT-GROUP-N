@@ -1168,7 +1168,7 @@ export const CarromBoard: React.FC<CarromBoardProps> = ({
             }
             const aiPow = aiDifficulty === 'hard' ? 86 : aiDifficulty === 'medium' ? 76 : 64;
             executeStrike(sx, angleDeg, aiPow, 'opponent', true);
-          }, 1200);
+          }, 1000);
         }
       };
 
@@ -1179,30 +1179,45 @@ export const CarromBoard: React.FC<CarromBoardProps> = ({
 
   executeStrikeRef.current = executeStrike;
 
-  // Automated 1.2-second Smart AI Bot shot when playing in Bot Match rooms (`seats[turnIndex].isBot`)
+  // Automated 1.0-second Smart AI Bot shot when playing in Bot Match rooms (`seats[turnIndex].isBot`)
+  const carromRoomCode = currentRoom?.roomCode || '';
+  const carromRoomStatus = currentRoom?.status || '';
+  const carromRoomTurnUid =
+    currentRoom?.turnUid || currentRoom?.currentTurn || currentRoom?.currentTurnUserId || '';
+  const carromRoomMoveId = currentRoom?.lastMove?.moveId || 'init';
+  const carromRoomIsBotMatch = Boolean(currentRoom?.isBotMatch);
+  const carromRoomP1 = currentRoom
+    ? currentRoom.hostId || currentRoom.players[0]?.id || currentRoom.player1Id || ''
+    : '';
+  const carromRoomP2 = currentRoom
+    ? currentRoom.guestId || currentRoom.players[1]?.id || currentRoom.player2Id || ''
+    : '';
+  const carromIsBotOpponent = Boolean(
+    currentRoom &&
+      (currentRoom.seats?.some((s) => isSameUserId(s.uid, carromRoomP2) && s.isBot) ||
+        isBotPlayerId(carromRoomP2))
+  );
+
   useEffect(() => {
-    const room = currentRoom;
-    const roomP1 = room ? room.hostId || room.players[0]?.id || room.player1Id || '' : '';
-    const roomP2 = room ? room.guestId || room.players[1]?.id || room.player2Id || '' : '';
-    const isBotOpponent = Boolean(
-      room &&
-        (room.seats?.some((s) => isSameUserId(s.uid, roomP2) && s.isBot) ||
-          isBotPlayerId(roomP2))
-    );
     if (
-      !room ||
-      (!room.isBotMatch && !isBotOpponent) ||
-      room.status === 'finished' ||
+      !carromRoomCode ||
+      (!carromRoomIsBotMatch && !carromIsBotOpponent) ||
+      carromRoomStatus === 'finished' ||
       finishedRef.current ||
-      isSimulating ||
-      turn !== 'opponent'
+      isSimulating
     ) {
       return;
     }
-    if (!roomP1 || !isSameUserId(roomP1, activePlayerId) || !isBotOpponent) {
+    if (!carromRoomP1 || !isSameUserId(carromRoomP1, activePlayerId) || !carromIsBotOpponent) {
       return;
     }
-    const shotLockKey = `${room.roomCode}:${room.lastMove?.moveId || 'init'}:${scores.player}-${scores.opponent}:${turn}`;
+    const isBotSeatTurn =
+      turn === 'opponent' ||
+      (Boolean(carromRoomTurnUid) && isSameUserId(carromRoomTurnUid, carromRoomP2));
+    if (!isBotSeatTurn) {
+      return;
+    }
+    const shotLockKey = `${carromRoomCode}:${carromRoomMoveId}:${scores.player}-${scores.opponent}:${carromRoomTurnUid || turn}`;
     if (botShotLockRef.current === shotLockKey) {
       return;
     }
@@ -1211,16 +1226,21 @@ export const CarromBoard: React.FC<CarromBoardProps> = ({
       const liveRoom = currentRoomRef.current;
       if (
         !liveRoom ||
-        liveRoom.roomCode !== room.roomCode ||
-        (!liveRoom.isBotMatch && !isBotOpponent) ||
+        liveRoom.roomCode !== carromRoomCode ||
+        (!liveRoom.isBotMatch && !carromIsBotOpponent) ||
         liveRoom.status === 'finished' ||
         finishedRef.current ||
         isSimulatingRef.current ||
-        turnRef.current !== 'opponent' ||
         botShotLockRef.current === shotLockKey
       ) {
         return;
       }
+      const liveTurnUid =
+        liveRoom.turnUid || liveRoom.currentTurn || liveRoom.currentTurnUserId || '';
+      if (turnRef.current !== 'opponent' && (!liveTurnUid || !isSameUserId(liveTurnUid, carromRoomP2))) {
+        return;
+      }
+      turnRef.current = 'opponent';
       botShotLockRef.current = shotLockKey;
 
       const targets = coinsRef.current.filter(
@@ -1252,10 +1272,26 @@ export const CarromBoard: React.FC<CarromBoardProps> = ({
       }
       const aiPow = aiDifficulty === 'hard' ? 86 : aiDifficulty === 'medium' ? 76 : 64;
       executeStrike(sx, angleDeg, aiPow, 'opponent', true);
-    }, 1200);
+    }, 1000);
 
     return () => window.clearTimeout(timer);
-  }, [activePlayerId, aiDifficulty, currentRoom, executeStrike, isSimulating, scores.opponent, scores.player, turn]);
+  }, [
+    activePlayerId,
+    aiDifficulty,
+    carromIsBotOpponent,
+    carromRoomCode,
+    carromRoomIsBotMatch,
+    carromRoomMoveId,
+    carromRoomP1,
+    carromRoomP2,
+    carromRoomStatus,
+    carromRoomTurnUid,
+    executeStrike,
+    isSimulating,
+    scores.opponent,
+    scores.player,
+    turn,
+  ]);
 
   const getBoardCoords = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
