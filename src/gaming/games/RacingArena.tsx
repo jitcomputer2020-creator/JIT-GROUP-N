@@ -56,6 +56,7 @@ export const RacingArena: React.FC<RacingArenaProps> = ({
   actor,
   onMatchFinish,
 }) => {
+  const arenaRootRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const roomRef = useRef<GameRoomDoc>(room);
   roomRef.current = room;
@@ -84,6 +85,14 @@ export const RacingArena: React.FC<RacingArenaProps> = ({
   const [hudRacers, setHudRacers] = useState<RacingRacerState[]>(
     Object.values(room.liveRacers || {})
   );
+
+  // Auto-focus Racing Arena on match start
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      arenaRootRef.current?.focus({ preventScroll: true });
+    }, 40);
+    return () => window.clearTimeout(t);
+  }, [room.roomCode, room.status]);
 
   // Reset on rematch
   useEffect(() => {
@@ -214,6 +223,9 @@ export const RacingArena: React.FC<RacingArenaProps> = ({
       }
 
       r.distance += r.speed * dt;
+      r.x = Math.round(ROAD_W / 2 + r.laneX * ((ROAD_W - 280) * 0.44));
+      r.lane = r.laneX < -0.25 ? 0 : r.laneX > 0.25 ? 2 : 1;
+      r.lap = 1;
       if (r.distance >= TRACK_GOAL) {
         r.distance = TRACK_GOAL;
         r.finished = true;
@@ -408,61 +420,66 @@ export const RacingArena: React.FC<RacingArenaProps> = ({
   const myRacer = hudRacers.find((r) => r.uid === actor.uid) || localRacerRef.current;
 
   return (
-    <div className="space-y-3">
-      {/* Telemetry Strip */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 rounded-2xl bg-slate-900 text-white border border-slate-800 text-xs font-bold">
-        <div className="flex items-center gap-3">
-          <span className="inline-flex items-center gap-1.5 text-sky-400">
-            <Gauge className="w-4 h-4" />
-            <span className="font-mono tabular-nums">{Math.round(myRacer.speed)} km/h</span>
-          </span>
-          <span className="text-slate-600">·</span>
-          <span className="inline-flex items-center gap-1 text-amber-400 font-mono tabular-nums">
-            <Zap className="w-3.5 h-3.5" /> Nitro {Math.round(myRacer.nitro)}%
+    <div
+      ref={arenaRootRef}
+      tabIndex={0}
+      className="h-[calc(100dvh-130px)] min-h-[420px] flex flex-col gap-1.5 overflow-hidden outline-none select-none"
+    >
+      {/* Compact Telemetry + Live Track Progress */}
+      <div className="shrink-0 space-y-1.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-2xl bg-slate-900 text-white border border-slate-800 text-[11px] font-bold">
+          <div className="flex items-center gap-3">
+            <span className="inline-flex items-center gap-1.5 text-sky-400">
+              <Gauge className="w-3.5 h-3.5" />
+              <span className="font-mono tabular-nums">{Math.round(myRacer.speed)} km/h</span>
+            </span>
+            <span className="text-slate-600">·</span>
+            <span className="inline-flex items-center gap-1 text-amber-400 font-mono tabular-nums">
+              <Zap className="w-3.5 h-3.5" /> Nitro {Math.round(myRacer.nitro)}%
+            </span>
+          </div>
+          <span className="text-slate-300 font-mono tabular-nums">
+            {Math.round(myRacer.distance)}m / {TRACK_GOAL}m
           </span>
         </div>
-        <span className="text-slate-400 font-mono tabular-nums">
-          {Math.round(myRacer.distance)}m / {TRACK_GOAL}m
-        </span>
+
+        <div className="grid grid-cols-2 gap-2 px-1">
+          {room.seats.slice(0, 2).map((seat, idx) => {
+            const r = hudRacers.find((x) => x.uid === seat.uid);
+            const pct = Math.min(100, Math.round(((r?.distance || 0) / TRACK_GOAL) * 100));
+            return (
+              <div key={seat.uid} className="space-y-0.5">
+                <div className="flex justify-between text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                  <span className="truncate">{idx === 0 ? 'P1 Cyan' : 'P2 Gold'} · {seat.name.split(' ')[0]}</span>
+                  <span className="font-mono tabular-nums">{pct}%</span>
+                </div>
+                <div className="h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                  <div
+                    className={`h-full transition-all duration-150 ${
+                      idx === 0 ? 'bg-cyan-500' : 'bg-amber-500'
+                    }`}
+                    style={{ width: `${pct}%` }}
+                  />
+                </div>
+              </div>
+            );
+          })}
+        </div>
       </div>
 
-      {/* Live Track Progress Bars for Both Racers */}
-      <div className="space-y-1.5 px-1">
-        {room.seats.slice(0, 2).map((seat, idx) => {
-          const r = hudRacers.find((x) => x.uid === seat.uid);
-          const pct = Math.min(100, Math.round(((r?.distance || 0) / TRACK_GOAL) * 100));
-          return (
-            <div key={seat.uid} className="space-y-0.5">
-              <div className="flex justify-between text-[11px] font-bold text-slate-700 dark:text-slate-300">
-                <span>{idx === 0 ? 'P1 Cyan' : 'P2 Gold'} · {seat.name}</span>
-                <span className="font-mono tabular-nums">{pct}%</span>
-              </div>
-              <div className="h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
-                <div
-                  className={`h-full transition-all duration-150 ${
-                    idx === 0 ? 'bg-cyan-500' : 'bg-amber-500'
-                  }`}
-                  style={{ width: `${pct}%` }}
-                />
-              </div>
-            </div>
-          );
-        })}
-      </div>
-
-      {/* Race Canvas */}
-      <div className="relative rounded-3xl overflow-hidden border border-slate-800 bg-slate-950 shadow-xl">
+      {/* Responsive Race Canvas */}
+      <div className="relative flex-1 min-h-0 flex items-center justify-center rounded-2xl overflow-hidden border border-slate-800 bg-slate-950 shadow-inner">
         <canvas
           ref={canvasRef}
           width={ROAD_W}
           height={ROAD_H}
-          className="w-full h-auto block select-none touch-none"
+          className="max-w-full max-h-full w-auto h-auto aspect-[5/3] object-contain block select-none touch-none"
         />
         {room.status === 'finished' && (
           <div className="absolute inset-0 bg-slate-950/75 flex items-center justify-center p-4">
-            <div className="bg-slate-900 border border-slate-700 rounded-3xl p-6 text-center max-w-sm space-y-2">
-              <Trophy className="w-10 h-10 text-amber-400 mx-auto" />
-              <h4 className="text-lg font-black text-white">
+            <div className="bg-slate-900 border border-slate-700 rounded-3xl p-5 text-center max-w-sm space-y-2">
+              <Trophy className="w-9 h-9 text-amber-400 mx-auto" />
+              <h4 className="text-base font-black text-white">
                 {room.winnerUid === actor.uid ? 'Checkered Flag! 1st Place!' : 'Race Finished'}
               </h4>
               <p className="text-xs text-slate-300">{room.lastActionText}</p>
@@ -472,33 +489,36 @@ export const RacingArena: React.FC<RacingArenaProps> = ({
       </div>
 
       {/* Touch & Desktop Controls */}
-      <div className="grid grid-cols-3 gap-2.5 select-none">
+      <div className="shrink-0 grid grid-cols-3 gap-2 select-none">
         <button
           type="button"
           onPointerDown={() => (controlsRef.current.left = true)}
           onPointerUp={() => (controlsRef.current.left = false)}
+          onPointerCancel={() => (controlsRef.current.left = false)}
           onPointerLeave={() => (controlsRef.current.left = false)}
-          className="py-3.5 rounded-2xl bg-slate-900 hover:bg-slate-800 active:scale-95 text-white font-bold text-xs flex items-center justify-center gap-1.5 touch-none"
+          className="py-3 rounded-2xl bg-slate-900 hover:bg-slate-800 active:scale-95 text-white font-bold text-xs flex items-center justify-center gap-1.5 touch-none"
         >
-          <ArrowLeft className="w-4 h-4" /> Steer Left
+          <ArrowLeft className="w-4 h-4" /> Left
         </button>
         <button
           type="button"
           onPointerDown={() => (controlsRef.current.boost = true)}
           onPointerUp={() => (controlsRef.current.boost = false)}
+          onPointerCancel={() => (controlsRef.current.boost = false)}
           onPointerLeave={() => (controlsRef.current.boost = false)}
-          className="py-3.5 rounded-2xl bg-amber-500 hover:bg-amber-600 active:scale-95 text-slate-950 font-black text-xs flex items-center justify-center gap-1.5 touch-none"
+          className="py-3 rounded-2xl bg-amber-500 hover:bg-amber-600 active:scale-95 text-slate-950 font-black text-xs flex items-center justify-center gap-1.5 touch-none"
         >
-          <Zap className="w-4 h-4 fill-slate-950" /> NITRO BOOST
+          <Zap className="w-4 h-4 fill-slate-950" /> NITRO
         </button>
         <button
           type="button"
           onPointerDown={() => (controlsRef.current.right = true)}
           onPointerUp={() => (controlsRef.current.right = false)}
+          onPointerCancel={() => (controlsRef.current.right = false)}
           onPointerLeave={() => (controlsRef.current.right = false)}
-          className="py-3.5 rounded-2xl bg-slate-900 hover:bg-slate-800 active:scale-95 text-white font-bold text-xs flex items-center justify-center gap-1.5 touch-none"
+          className="py-3 rounded-2xl bg-slate-900 hover:bg-slate-800 active:scale-95 text-white font-bold text-xs flex items-center justify-center gap-1.5 touch-none"
         >
-          Steer Right <ArrowRight className="w-4 h-4" />
+          Right <ArrowRight className="w-4 h-4" />
         </button>
       </div>
     </div>

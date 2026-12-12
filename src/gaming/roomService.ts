@@ -19,11 +19,16 @@ import {
   query,
   runTransaction,
   serverTimestamp,
-  setDoc,
-  updateDoc,
   where,
   Unsubscribe,
 } from 'firebase/firestore';
+import {
+  hasNestedArrays,
+  safeSetDoc,
+  safeTxSet,
+  safeTxUpdate,
+  safeUpdateDoc,
+} from './firestoreSafe';
 import { db, PRODUCTION_JIT_PROJECT_ID, normalizePhone10 } from '../lib/firebase';
 import { pickShuffledQuizQuestions } from '../services/gameAIEngine';
 import { UserProfile } from '../types';
@@ -120,6 +125,86 @@ export const INITIAL_CHESS_BOARD: (string | null)[][] = [
   ['♖', '♘', '♗', '♕', '♔', '♗', '♘', '♖'],
 ];
 
+export function writeLudoTokensMap(matrix: number[][]): {
+  p0: number[];
+  p1: number[];
+  p2: number[];
+  p3: number[];
+} {
+  const row = (i: number) =>
+    Array.isArray(matrix?.[i]) && matrix[i].length === 4
+      ? matrix[i].map((n) => (Number.isFinite(n) ? Number(n) : -1))
+      : [-1, -1, -1, -1];
+  return { p0: row(0), p1: row(1), p2: row(2), p3: row(3) };
+}
+
+export function readLudoTokensMatrix(raw: any): number[][] {
+  if (Array.isArray(raw) && raw.length === 4) {
+    return raw.map((r) =>
+      Array.isArray(r) && r.length === 4 ? r.map((n) => Number(n ?? -1)) : [-1, -1, -1, -1]
+    );
+  }
+  if (raw && typeof raw === 'object') {
+    const pick = (k: string, idx: number) => {
+      const arr = raw[k] ?? raw[String(idx)];
+      return Array.isArray(arr) && arr.length === 4
+        ? arr.map((n) => Number(n ?? -1))
+        : [-1, -1, -1, -1];
+    };
+    return [pick('p0', 0), pick('p1', 1), pick('p2', 2), pick('p3', 3)];
+  }
+  return [
+    [-1, -1, -1, -1],
+    [-1, -1, -1, -1],
+    [-1, -1, -1, -1],
+    [-1, -1, -1, -1],
+  ];
+}
+
+export function chessMatrixToCells(board: (string | null)[][]): string[] {
+  const cells: string[] = [];
+  for (let r = 0; r < 8; r++) {
+    for (let c = 0; c < 8; c++) {
+      cells.push(board[r]?.[c] || '');
+    }
+  }
+  return cells;
+}
+
+export function cellsToChessMatrix(rawCellsOrBoard: any): (string | null)[][] {
+  if (Array.isArray(rawCellsOrBoard)) {
+    if (rawCellsOrBoard.length === 64 && !Array.isArray(rawCellsOrBoard[0])) {
+      const out: (string | null)[][] = [];
+      for (let r = 0; r < 8; r++) {
+        out.push(
+          rawCellsOrBoard.slice(r * 8, r * 8 + 8).map((v) => (v ? String(v) : null))
+        );
+      }
+      return out;
+    }
+    if (rawCellsOrBoard.length === 8) {
+      return rawCellsOrBoard.map((row) =>
+        Array.isArray(row)
+          ? row.map((v) => (v ? String(v) : null))
+          : Array.from({ length: 8 }, (_, idx) => (row?.[String(idx)] ? String(row[String(idx)]) : null))
+      );
+    }
+  }
+  if (rawCellsOrBoard && typeof rawCellsOrBoard === 'object') {
+    const out: (string | null)[][] = [];
+    for (let r = 0; r < 8; r++) {
+      const row: (string | null)[] = [];
+      for (let c = 0; c < 8; c++) {
+        const val = rawCellsOrBoard[String(r * 8 + c)];
+        row.push(val ? String(val) : null);
+      }
+      out.push(row);
+    }
+    return out;
+  }
+  return INITIAL_CHESS_BOARD.map((r) => [...r]);
+}
+
 export function createInitialCarromCoins() {
   const cx = 170;
   const cy = 170;
@@ -127,10 +212,12 @@ export function createInitialCarromCoins() {
     id: string;
     x: number;
     y: number;
+    vx: number;
+    vy: number;
     r: number;
     type: 'white' | 'black' | 'queen';
     pocketed: boolean;
-  }> = [{ id: 'queen', x: cx, y: cy, r: 9.2, type: 'queen', pocketed: false }];
+  }> = [{ id: 'queen', x: cx, y: cy, vx: 0, vy: 0, r: 9.2, type: 'queen', pocketed: false }];
 
   for (let i = 0; i < 6; i++) {
     const a = (i * Math.PI) / 3 - Math.PI / 2;
@@ -138,6 +225,8 @@ export function createInitialCarromCoins() {
       id: `in_${i}`,
       x: Number((cx + Math.cos(a) * 20).toFixed(1)),
       y: Number((cy + Math.sin(a) * 20).toFixed(1)),
+      vx: 0,
+      vy: 0,
       r: 9.2,
       type: i % 2 === 0 ? 'white' : 'black',
       pocketed: false,
@@ -149,6 +238,8 @@ export function createInitialCarromCoins() {
       id: `out_${i}`,
       x: Number((cx + Math.cos(a) * 40).toFixed(1)),
       y: Number((cy + Math.sin(a) * 40).toFixed(1)),
+      vx: 0,
+      vy: 0,
       r: 9.2,
       type: i % 2 === 0 ? 'white' : 'black',
       pocketed: false,
@@ -200,13 +291,17 @@ export function createRacerSpawn(
   nowMs = Date.now()
 ): RacingRacerState {
   const isP1 = role === 'P1';
+  const laneX = isP1 ? -0.42 : 0.42;
   return {
     uid,
     name: name.slice(0, 32),
     role,
     color: isP1 ? '#06B6D4' : '#F59E0B',
     distance: 0,
-    laneX: isP1 ? -0.42 : 0.42,
+    laneX,
+    x: Math.round(400 + laneX * 228),
+    lane: isP1 ? 0 : 2,
+    lap: 1,
     speed: 0,
     nitro: 100,
     finished: false,
@@ -227,12 +322,12 @@ export function buildInitialBoardState(gameId: GamingGameId): any {
       };
     case 'ludo':
       return {
-        tokens: [
+        tokens: writeLudoTokensMap([
           [-1, -1, -1, -1],
           [-1, -1, -1, -1],
           [-1, -1, -1, -1],
           [-1, -1, -1, -1],
-        ],
+        ]),
         phase: 'roll',
         legalTokens: [],
         consecutiveSixes: 0,
@@ -247,7 +342,7 @@ export function buildInitialBoardState(gameId: GamingGameId): any {
       };
     case 'chess':
       return {
-        board: INITIAL_CHESS_BOARD.map((r) => [...r]),
+        cells: chessMatrixToCells(INITIAL_CHESS_BOARD),
         turn: 'white',
         status: 'active',
         lastMove: null,
@@ -368,7 +463,7 @@ export async function createGameRoom(params: {
     turnStartedAt: nowMs,
     diceValue: null,
     boardState: buildInitialBoardState(params.gameId),
-    ...(liveTanks ? { liveTanks, liveBullets: [] } : {}),
+    ...(liveTanks ? { liveTanks, liveBullets: [], liveBulletsByUid: {} } : {}),
     ...(liveRacers ? { liveRacers } : {}),
     scores,
     winnerUid: null,
@@ -382,7 +477,7 @@ export async function createGameRoom(params: {
     updatedAt: nowMs,
   };
 
-  await setDoc(doc(db, GAME_ROOMS_COL, roomCode), docData);
+  await safeSetDoc(doc(db, GAME_ROOMS_COL, roomCode), docData);
   return docData;
 }
 
@@ -418,7 +513,7 @@ export async function joinGameRoom(
             const role = alreadyIdx === 0 ? 'P1' : 'P2';
             tanks[actor.uid] = createTankSpawn(actor.uid, actor.name, role, nowMs);
             nextRoom.liveTanks = tanks;
-            tx.update(ref, {
+            safeTxUpdate(tx, ref, {
               [`liveTanks.${actor.uid}`]: tanks[actor.uid],
               updatedAt: nowMs,
             });
@@ -477,7 +572,7 @@ export async function joinGameRoom(
         }
       }
 
-      tx.update(ref, patch);
+      safeTxUpdate(tx, ref, patch);
 
       const safeRoom: GameRoomDoc = {
         ...room,
@@ -582,7 +677,7 @@ export async function convertRoomToBotMatch(
         patch[`liveRacers.${BOT_UID}`] = createRacerSpawn(BOT_UID, botLabel, 'P2', nowMs);
       }
 
-      tx.update(ref, patch);
+      safeTxUpdate(tx, ref, patch);
       return {
         ...room,
         ...patch,
@@ -697,7 +792,7 @@ export async function commitAtomicTurnAction(
         ...patch,
         updatedAt: nowMs,
       };
-      tx.update(ref, cleanPatch);
+      safeTxUpdate(tx, ref, cleanPatch);
       return { ...room, ...cleanPatch } as GameRoomDoc;
     });
   } catch {
@@ -742,7 +837,7 @@ export async function syncTankLiveFrame(params: {
     payload.status = 'finished';
     payload.lastActionText = `${params.tank.name} won Tank Battle!`;
   }
-  await updateDoc(ref, payload).catch(() => {});
+  await safeUpdateDoc(ref, payload).catch(() => {});
 }
 
 export async function syncRacingLiveFrame(params: {
@@ -757,7 +852,22 @@ export async function syncRacingLiveFrame(params: {
   const ref = doc(db, GAME_ROOMS_COL, code);
   const nowMs = Date.now();
   const payload: Record<string, any> = {
-    [`liveRacers.${cleanUid}`]: { ...params.racer, uid: cleanUid, updatedAt: nowMs },
+    [`liveRacers.${cleanUid}`]: {
+      ...params.racer,
+      uid: cleanUid,
+      x: Number.isFinite(params.racer.x)
+        ? params.racer.x
+        : Math.round(400 + (params.racer.laneX || 0) * 228),
+      lane: Number.isFinite(params.racer.lane)
+        ? params.racer.lane
+        : params.racer.laneX < -0.25
+        ? 0
+        : params.racer.laneX > 0.25
+        ? 2
+        : 1,
+      lap: Number(params.racer.lap || 1),
+      updatedAt: nowMs,
+    },
     [`scores.${cleanUid}`]: Math.round(params.racer.distance),
     updatedAt: nowMs,
   };
@@ -766,7 +876,7 @@ export async function syncRacingLiveFrame(params: {
     payload.status = 'finished';
     payload.lastActionText = `${params.racer.name} crossed the Finish Line first!`;
   }
-  await updateDoc(ref, payload).catch(() => {});
+  await safeUpdateDoc(ref, payload).catch(() => {});
 }
 
 export async function rematchGameRoom(roomCode: string): Promise<GameRoomDoc | null> {
@@ -810,7 +920,7 @@ export async function rematchGameRoom(roomCode: string): Promise<GameRoomDoc | n
         });
         patch.liveRacers = nextRacers;
       }
-      tx.update(ref, patch as Record<string, any>);
+      safeTxUpdate(tx, ref, patch as Record<string, any>);
       return { ...room, ...patch } as GameRoomDoc;
     });
   } catch {
@@ -877,7 +987,8 @@ export async function creditWinPointsToUser(params: {
       const nextWon =
         Number(prev?.gamesWon ?? prevStats?.gamesWon ?? 0) + (params.outcome === 'win' ? 1 : 0);
 
-      tx.set(
+      safeTxSet(
+        tx,
         userRef,
         {
           id: params.actor.uid,
@@ -906,13 +1017,20 @@ export interface DiagnosticReport {
 }
 
 export function runSelfDiagnosticCheck(): DiagnosticReport {
+  const tankState = buildInitialBoardState('tank_battle');
+  const ludoState = buildInitialBoardState('ludo');
+  const carromState = buildInitialBoardState('carrom');
+  const chessState = buildInitialBoardState('chess');
+  const racingState = buildInitialBoardState('racing');
+  const quizState = buildInitialBoardState('quiz');
+
   const details: Record<GamingGameId, boolean> = {
-    tank_battle: Boolean(GAMING_CATALOG.find((g) => g.id === 'tank_battle') && db),
-    ludo: Boolean(GAMING_CATALOG.find((g) => g.id === 'ludo') && buildInitialBoardState('ludo').tokens),
-    carrom: Boolean(GAMING_CATALOG.find((g) => g.id === 'carrom') && buildInitialBoardState('carrom').coins?.length === 13),
-    chess: Boolean(GAMING_CATALOG.find((g) => g.id === 'chess') && buildInitialBoardState('chess').board?.length === 8),
-    racing: Boolean(GAMING_CATALOG.find((g) => g.id === 'racing') && buildInitialBoardState('racing').lapGoal === 3000),
-    quiz: Boolean(GAMING_CATALOG.find((g) => g.id === 'quiz') && buildInitialBoardState('quiz').questions?.length === 10),
+    tank_battle: Boolean(GAMING_CATALOG.find((g) => g.id === 'tank_battle') && db && !hasNestedArrays(tankState)),
+    ludo: Boolean(GAMING_CATALOG.find((g) => g.id === 'ludo') && ludoState.tokens?.p0?.length === 4 && !hasNestedArrays(ludoState)),
+    carrom: Boolean(GAMING_CATALOG.find((g) => g.id === 'carrom') && carromState.coins?.length === 13 && !hasNestedArrays(carromState)),
+    chess: Boolean(GAMING_CATALOG.find((g) => g.id === 'chess') && chessState.cells?.length === 64 && !hasNestedArrays(chessState)),
+    racing: Boolean(GAMING_CATALOG.find((g) => g.id === 'racing') && racingState.lapGoal === 3000 && !hasNestedArrays(racingState)),
+    quiz: Boolean(GAMING_CATALOG.find((g) => g.id === 'quiz') && quizState.questions?.length === 10 && !hasNestedArrays(quizState)),
   };
   const verifiedCount = CORE_GAMING_IDS.filter((id) => details[id]).length;
   const ready = verifiedCount === 6 && db.app.options.projectId === PRODUCTION_JIT_PROJECT_ID;

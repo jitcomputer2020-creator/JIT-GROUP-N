@@ -21,7 +21,13 @@ import {
 } from '../services/gameAIEngine';
 import { LUDO_COLORS } from '../components/games/LudoBoard';
 import { BOT_UID, GameRoomDoc } from './types';
-import { commitAtomicTurnAction } from './roomService';
+import {
+  cellsToChessMatrix,
+  chessMatrixToCells,
+  commitAtomicTurnAction,
+  readLudoTokensMatrix,
+  writeLudoTokensMap,
+} from './roomService';
 
 function getLudoSeatSlotForTurnIndex(room: GameRoomDoc, turnIdx: number): 0 | 1 | 2 | 3 {
   if (room.seats.length <= 2) {
@@ -43,9 +49,7 @@ export async function rollLudoDiceForRoom(roomCode: string, actorUid: string): P
     const bs = room.boardState || {};
     if (bs.phase === 'select') return null;
 
-    const tokens: number[][] = Array.isArray(bs.tokens)
-      ? bs.tokens.map((a: number[]) => [...a])
-      : [[-1, -1, -1, -1], [-1, -1, -1, -1], [-1, -1, -1, -1], [-1, -1, -1, -1]];
+    const tokens = readLudoTokensMatrix(bs.tokens);
     const ludoCorner = getLudoSeatSlotForTurnIndex(room, room.currentTurnIndex);
     const sixes = roll === 6 ? Number(bs.consecutiveSixes || 0) + 1 : 0;
     const nextTurnIdx = (room.currentTurnIndex + 1) % Math.max(1, room.seats.length);
@@ -60,7 +64,7 @@ export async function rollLudoDiceForRoom(roomCode: string, actorUid: string): P
         lastActionText: msg,
         boardState: {
           ...bs,
-          tokens,
+          tokens: writeLudoTokensMap(tokens),
           phase: 'roll',
           legalTokens: [],
           consecutiveSixes: 0,
@@ -79,7 +83,7 @@ export async function rollLudoDiceForRoom(roomCode: string, actorUid: string): P
         lastActionText: msg,
         boardState: {
           ...bs,
-          tokens,
+          tokens: writeLudoTokensMap(tokens),
           phase: 'roll',
           legalTokens: [],
           consecutiveSixes: 0,
@@ -101,7 +105,7 @@ export async function rollLudoDiceForRoom(roomCode: string, actorUid: string): P
       lastActionText: msg,
       boardState: {
         ...bs,
-        tokens,
+        tokens: writeLudoTokensMap(tokens),
         phase: 'select',
         legalTokens: legal,
         consecutiveSixes: sixes,
@@ -150,9 +154,7 @@ function applyLudoMovePatch(
   nowMs: number
 ): Partial<GameRoomDoc> {
   const bs = room.boardState || {};
-  const tokens: number[][] = Array.isArray(bs.tokens)
-    ? bs.tokens.map((a: number[]) => [...a])
-    : [[-1, -1, -1, -1], [-1, -1, -1, -1], [-1, -1, -1, -1], [-1, -1, -1, -1]];
+  const tokens = readLudoTokensMatrix(bs.tokens);
   const prevPos = tokens[ludoCorner][tokenIdx];
   const nextPos = prevPos === -1 ? 0 : prevPos + roll;
   tokens[ludoCorner][tokenIdx] = nextPos;
@@ -196,7 +198,7 @@ function applyLudoMovePatch(
       lastActionText: `${actorName} won Ludo!`,
       boardState: {
         ...bs,
-        tokens,
+        tokens: writeLudoTokensMap(tokens),
         phase: 'finished',
         legalTokens: [],
         consecutiveSixes: 0,
@@ -218,7 +220,7 @@ function applyLudoMovePatch(
     lastActionText: bonusRoll ? `${moveMsg} (Bonus roll!)` : moveMsg,
     boardState: {
       ...bs,
-      tokens,
+      tokens: writeLudoTokensMap(tokens),
       phase: 'roll',
       legalTokens: [],
       consecutiveSixes: bonusRoll && roll === 6 ? sixes : 0,
@@ -233,9 +235,7 @@ export async function executeLudoBotOrAutoTurn(room: GameRoomDoc): Promise<void>
     const seat = live.seats[live.currentTurnIndex];
     if (!seat) return null;
     const bs = live.boardState || {};
-    const tokens: number[][] = Array.isArray(bs.tokens)
-      ? bs.tokens.map((a: number[]) => [...a])
-      : [[-1, -1, -1, -1], [-1, -1, -1, -1], [-1, -1, -1, -1], [-1, -1, -1, -1]];
+    const tokens = readLudoTokensMatrix(bs.tokens);
     const ludoCorner = getLudoSeatSlotForTurnIndex(live, live.currentTurnIndex);
 
     if (bs.phase === 'select' && Array.isArray(bs.legalTokens) && bs.legalTokens.length > 0) {
@@ -268,7 +268,7 @@ export async function executeLudoBotOrAutoTurn(room: GameRoomDoc): Promise<void>
         lastActionText: msg,
         boardState: {
           ...bs,
-          tokens,
+          tokens: writeLudoTokensMap(tokens),
           phase: 'roll',
           legalTokens: [],
           consecutiveSixes: 0,
@@ -287,7 +287,7 @@ export async function executeLudoBotOrAutoTurn(room: GameRoomDoc): Promise<void>
         lastActionText: msg,
         boardState: {
           ...bs,
-          tokens,
+          tokens: writeLudoTokensMap(tokens),
           phase: 'roll',
           legalTokens: [],
           consecutiveSixes: 0,
@@ -317,7 +317,7 @@ export async function moveChessPieceForRoom(
 
     const myColor: 'white' | 'black' = room.currentTurnIndex === 0 ? 'white' : 'black';
     const bs = room.boardState || {};
-    const board: (string | null)[][] = Array.isArray(bs.board) ? bs.board : [];
+    const board = cellsToChessMatrix(bs.cells ?? bs.board);
     const legal = getLegalMovesForSquare(board, from[0], from[1], myColor);
     const chosen = legal.find((m) => m.to[0] === to[0] && m.to[1] === to[1]);
     if (!chosen) return null;
@@ -352,7 +352,7 @@ export async function moveChessPieceForRoom(
       turnStartedAt: nowMs,
       lastActionText: notation,
       boardState: {
-        board: nextBoard,
+        cells: chessMatrixToCells(nextBoard),
         turn: nextColor,
         status: nextStatus,
         lastMove: { from, to, piece: chosen.piece, captured: chosen.captured || null },
@@ -370,7 +370,7 @@ export async function executeChessBotOrAutoTurn(room: GameRoomDoc): Promise<void
     const seat = live.seats[live.currentTurnIndex];
     if (!seat) return null;
     const bs = live.boardState || {};
-    const board: (string | null)[][] = Array.isArray(bs.board) ? bs.board : [];
+    const board = cellsToChessMatrix(bs.cells ?? bs.board);
     const color: 'white' | 'black' = live.currentTurnIndex === 0 ? 'white' : 'black';
 
     let picked = color === 'black' ? getChessAIMove(board, live.difficulty) : null;
@@ -419,7 +419,7 @@ export async function executeChessBotOrAutoTurn(room: GameRoomDoc): Promise<void
       turnStartedAt: nowMs,
       lastActionText: notation,
       boardState: {
-        board: nextBoard,
+        cells: chessMatrixToCells(nextBoard),
         turn: nextColor,
         status: nextStatus,
         lastMove: {
@@ -442,7 +442,16 @@ export async function executeChessBotOrAutoTurn(room: GameRoomDoc): Promise<void
 export async function commitCarromShotResult(params: {
   roomCode: string;
   actorUid: string;
-  nextCoins: Array<{ id: string; x: number; y: number; r: number; type: 'white' | 'black' | 'queen'; pocketed: boolean }>;
+  nextCoins: Array<{
+    id: string;
+    x: number;
+    y: number;
+    vx: number;
+    vy: number;
+    r: number;
+    type: 'white' | 'black' | 'queen';
+    pocketed: boolean;
+  }>;
   pointsAdded: number;
   pocketedThisShot: number;
   queenPocketedNow: boolean;
@@ -535,8 +544,16 @@ export async function executeCarromBotOrAutoTurn(room: GameRoomDoc): Promise<voi
     const seat = live.seats[live.currentTurnIndex];
     if (!seat) return null;
     const bs = live.boardState || {};
-    const coins: Array<{ id: string; x: number; y: number; r: number; type: 'white' | 'black' | 'queen'; pocketed: boolean }> =
-      Array.isArray(bs.coins) ? bs.coins.map((c: any) => ({ ...c })) : [];
+    const coins: Array<{
+      id: string;
+      x: number;
+      y: number;
+      vx: number;
+      vy: number;
+      r: number;
+      type: 'white' | 'black' | 'queen';
+      pocketed: boolean;
+    }> = Array.isArray(bs.coins) ? bs.coins.map((c: any) => ({ ...c, vx: Number(c.vx || 0), vy: Number(c.vy || 0) })) : [];
 
     const activeTargets = coins.filter((c) => !c.pocketed && c.type !== 'queen');
     const nextScores = { ...(live.scores || {}) };

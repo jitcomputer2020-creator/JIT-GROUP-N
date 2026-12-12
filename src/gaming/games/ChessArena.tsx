@@ -12,7 +12,7 @@ import { Crown, Trophy } from 'lucide-react';
 import { getLegalMovesForSquare, getPieceColor } from '../../services/gameAIEngine';
 import { soundFx } from '../../utils/soundFx';
 import { GameRoomDoc, GamingActor } from '../types';
-import { INITIAL_CHESS_BOARD } from '../roomService';
+import { cellsToChessMatrix } from '../roomService';
 import { moveChessPieceForRoom } from '../turnLogic';
 
 interface ChessArenaProps {
@@ -31,7 +31,7 @@ export const ChessArena: React.FC<ChessArenaProps> = ({
   onMatchFinish,
 }) => {
   const bs = room.boardState || {};
-  const board: (string | null)[][] = Array.isArray(bs.board) ? bs.board : INITIAL_CHESS_BOARD;
+  const board = cellsToChessMatrix(bs.cells ?? bs.board);
   const chessStatus: string = bs.status || 'active';
   const lastMove = bs.lastMove || null;
   const captured = bs.captured || { white: [], black: [] };

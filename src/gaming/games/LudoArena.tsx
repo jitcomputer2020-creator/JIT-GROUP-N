@@ -7,11 +7,12 @@
  * - Works seamlessly with 1000ms AI Bot Auto-Play and 12s Human Turn Countdown
  */
 
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Dice5, Trophy } from 'lucide-react';
 import { LudoBoard, LUDO_COLORS } from '../../components/games/LudoBoard';
 import { soundFx } from '../../utils/soundFx';
 import { GameRoomDoc, GamingActor } from '../types';
+import { readLudoTokensMatrix } from '../roomService';
 import { moveLudoTokenForRoom, rollLudoDiceForRoom } from '../turnLogic';
 
 interface LudoArenaProps {
@@ -29,10 +30,9 @@ export const LudoArena: React.FC<LudoArenaProps> = ({
   turnSecondsLeft,
   onMatchFinish,
 }) => {
+  const [isRollingDice, setIsRollingDice] = useState(false);
   const bs = room.boardState || {};
-  const tokens: number[][] = Array.isArray(bs.tokens)
-    ? bs.tokens
-    : [[-1, -1, -1, -1], [-1, -1, -1, -1], [-1, -1, -1, -1], [-1, -1, -1, -1]];
+  const tokens = readLudoTokensMatrix(bs.tokens);
   const phase: 'roll' | 'select' | 'finished' = bs.phase || 'roll';
   const legalTokens: number[] = Array.isArray(bs.legalTokens) ? bs.legalTokens : [];
   const diceVal = Number(room.diceValue || 6);
@@ -71,9 +71,14 @@ export const LudoArena: React.FC<LudoArenaProps> = ({
   }, [room.status, room.winnerUid, room.seats, actor.uid, onMatchFinish]);
 
   const handleRoll = async () => {
-    if (!isMyTurn || phase !== 'roll' || room.status !== 'playing') return;
+    if (!isMyTurn || phase !== 'roll' || room.status !== 'playing' || isRollingDice) return;
+    setIsRollingDice(true);
     soundFx.playDice();
-    await rollLudoDiceForRoom(room.roomCode, actor.uid);
+    try {
+      await rollLudoDiceForRoom(room.roomCode, actor.uid);
+    } finally {
+      window.setTimeout(() => setIsRollingDice(false), 260);
+    }
   };
 
   const handleTokenSelect = async (tokenIdx: number) => {
@@ -130,12 +135,16 @@ export const LudoArena: React.FC<LudoArenaProps> = ({
             <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
               Dice Value
             </p>
-            <div className="w-16 h-16 mx-auto rounded-2xl bg-white dark:bg-slate-900 border-2 border-slate-200 dark:border-slate-700 flex items-center justify-center text-3xl font-black text-slate-900 dark:text-white shadow-sm">
+            <div
+              className={`w-16 h-16 mx-auto rounded-2xl bg-white dark:bg-slate-900 border-2 border-slate-200 dark:border-slate-700 flex items-center justify-center text-3xl font-black text-slate-900 dark:text-white shadow-sm transition-transform duration-200 ${
+                isRollingDice ? 'rotate-180 scale-110' : ''
+              }`}
+            >
               {diceVal}
             </div>
             <button
               type="button"
-              disabled={!isMyTurn || phase !== 'roll' || room.status !== 'playing'}
+              disabled={!isMyTurn || phase !== 'roll' || room.status !== 'playing' || isRollingDice}
               onClick={handleRoll}
               className="w-full py-3 min-h-[44px] rounded-2xl bg-blue-600 hover:bg-blue-700 disabled:opacity-45 text-white font-bold text-xs flex items-center justify-center gap-2 transition-colors"
             >

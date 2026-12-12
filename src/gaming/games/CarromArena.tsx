@@ -17,6 +17,8 @@ interface CarromCoin {
   id: string;
   x: number;
   y: number;
+  vx?: number;
+  vy?: number;
   r: number;
   type: 'white' | 'black' | 'queen';
   pocketed: boolean;
@@ -237,12 +239,14 @@ export const CarromArena: React.FC<CarromArenaProps> = ({
         // Shot finished -> commit atomically to Firestore
         const strikerBody = list.find((b) => b.id === 'striker');
         const foul = Boolean(strikerBody?.pocketed);
-        const nextCoins: CarromCoin[] = list
+        const nextCoins = list
           .filter((b) => b.type !== 'striker')
           .map((b) => ({
             id: b.id,
             x: Number(b.x.toFixed(1)),
             y: Number(b.y.toFixed(1)),
+            vx: 0,
+            vy: 0,
             r: b.r,
             type: b.type as 'white' | 'black' | 'queen',
             pocketed: b.pocketed,

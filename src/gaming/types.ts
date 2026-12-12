@@ -184,6 +184,9 @@ export interface RacingRacerState {
   color: string;
   distance: number; // 0..3000
   laneX: number; // -1..1
+  x?: number; // 0..800 horizontal canvas coordinate
+  lane?: number; // 0..2 track lane index
+  lap?: number; // 1..1
   speed: number;
   nitro: number; // 0..100
   finished: boolean;
