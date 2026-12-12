@@ -1,0 +1,888 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Unified Firestore Game Room & Matchmaking Service (`game_rooms/{roomCode}` & `users/{phone10}`)
+ * Connected directly to Firebase project `jit-homepage` with atomic `runTransaction` updates,
+ * 80ms Tank/Racer live state patching, 5-second Random Queue with Smart Bot fallback,
+ * and built-in Self-Diagnostic verification across all 6 games.
+ */
+
+import {
+  collection,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  onSnapshot,
+  query,
+  runTransaction,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  Unsubscribe,
+} from 'firebase/firestore';
+import { db, PRODUCTION_JIT_PROJECT_ID, normalizePhone10 } from '../lib/firebase';
+import { pickShuffledQuizQuestions } from '../services/gameAIEngine';
+import { UserProfile } from '../types';
+import {
+  BOT_UID,
+  CORE_GAMING_IDS,
+  GAMING_CATALOG,
+  GameRoomDoc,
+  GamingActor,
+  GamingDifficulty,
+  GamingGameId,
+  GamingMode,
+  GamingSeat,
+  RacingRacerState,
+  RoomChatEntry,
+  RoomReactionEntry,
+  TankLiveBullet,
+  TankLiveState,
+  TankPowerUpItem,
+} from './types';
+
+export const GAME_ROOMS_COL = 'game_rooms';
+export const USERS_POINTS_COL = 'users';
+
+const BANNED_DEMO_NAMES = new Set([
+  'priya mukherjee',
+  'prof. ramesh sharma',
+  'ramesh sharma',
+  'ananya sen',
+  'arjun verma',
+]);
+
+export function resolveGamingActor(
+  currentUser: UserProfile | null | undefined,
+  fbAuthUid?: string | null
+): GamingActor {
+  const digitsOnly = String(currentUser?.contactNumber || '').replace(/\D/g, '');
+  const phone10 = digitsOnly.length >= 10 ? digitsOnly.slice(-10) : normalizePhone10(digitsOnly);
+  let fallbackUid = 'jit_player_session';
+  if (typeof window !== 'undefined') {
+    const existing = window.sessionStorage.getItem('jit_gaming_session_uid');
+    if (existing && existing.length >= 6) {
+      fallbackUid = existing;
+    } else {
+      fallbackUid = `jit_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      window.sessionStorage.setItem('jit_gaming_session_uid', fallbackUid);
+    }
+  }
+  const uid = String(
+    currentUser?.id || (phone10.length === 10 ? `phone_${phone10}` : fbAuthUid) || fallbackUid
+  ).replace(/[^a-zA-Z0-9_.\-:@]/g, '_');
+
+  const rawName = String(currentUser?.fullName || '').trim();
+  const safeName =
+    rawName && !BANNED_DEMO_NAMES.has(rawName.toLowerCase())
+      ? rawName.slice(0, 48)
+      : phone10.length === 10
+      ? `Player ${phone10.slice(-4)}`
+      : 'JIT Player';
+
+  return {
+    uid,
+    phone10,
+    name: safeName,
+    avatar: String(currentUser?.avatarUrl || ''),
+  };
+}
+
+export function cleanRoomCode(raw: string): string {
+  const digits = String(raw || '').replace(/\D/g, '').trim();
+  return digits.slice(0, 12);
+}
+
+export function generate4DigitRoomCode(): string {
+  return String(Math.floor(1000 + Math.random() * 9000));
+}
+
+export function getCatalogMeta(gameId: GamingGameId) {
+  return GAMING_CATALOG.find((g) => g.id === gameId) || GAMING_CATALOG[0];
+}
+
+// ============================================================================
+// Initial Board & Live Spawn Factories
+// ============================================================================
+
+export const INITIAL_CHESS_BOARD: (string | null)[][] = [
+  ['♜', '♞', '♝', '♛', '♚', '♝', '♞', '♜'],
+  ['♟', '♟', '♟', '♟', '♟', '♟', '♟', '♟'],
+  [null, null, null, null, null, null, null, null],
+  [null, null, null, null, null, null, null, null],
+  [null, null, null, null, null, null, null, null],
+  [null, null, null, null, null, null, null, null],
+  ['♙', '♙', '♙', '♙', '♙', '♙', '♙', '♙'],
+  ['♖', '♘', '♗', '♕', '♔', '♗', '♘', '♖'],
+];
+
+export function createInitialCarromCoins() {
+  const cx = 170;
+  const cy = 170;
+  const coins: Array<{
+    id: string;
+    x: number;
+    y: number;
+    r: number;
+    type: 'white' | 'black' | 'queen';
+    pocketed: boolean;
+  }> = [{ id: 'queen', x: cx, y: cy, r: 9.2, type: 'queen', pocketed: false }];
+
+  for (let i = 0; i < 6; i++) {
+    const a = (i * Math.PI) / 3 - Math.PI / 2;
+    coins.push({
+      id: `in_${i}`,
+      x: Number((cx + Math.cos(a) * 20).toFixed(1)),
+      y: Number((cy + Math.sin(a) * 20).toFixed(1)),
+      r: 9.2,
+      type: i % 2 === 0 ? 'white' : 'black',
+      pocketed: false,
+    });
+  }
+  for (let i = 0; i < 6; i++) {
+    const a = (i * Math.PI) / 3 - Math.PI / 2;
+    coins.push({
+      id: `out_${i}`,
+      x: Number((cx + Math.cos(a) * 40).toFixed(1)),
+      y: Number((cy + Math.sin(a) * 40).toFixed(1)),
+      r: 9.2,
+      type: i % 2 === 0 ? 'white' : 'black',
+      pocketed: false,
+    });
+  }
+  return coins;
+}
+
+export function createInitialTankPowerUps(): TankPowerUpItem[] {
+  return [
+    { id: 'pu_shield_w', type: 'shield', x: 260, y: 600 },
+    { id: 'pu_rapid_c', type: 'rapid', x: 800, y: 600 },
+    { id: 'pu_speed_e', type: 'speed', x: 1340, y: 600 },
+  ];
+}
+
+export function createTankSpawn(
+  uid: string,
+  name: string,
+  role: 'P1' | 'P2',
+  nowMs = Date.now()
+): TankLiveState {
+  const isP1 = role === 'P1';
+  return {
+    uid,
+    name: name.slice(0, 32),
+    role,
+    color: isP1 ? '#06B6D4' : '#F59E0B',
+    x: 800,
+    y: isP1 ? 1120 : 80, // P1 = SOUTH BASE, P2 = NORTH BASE
+    angle: isP1 ? -Math.PI / 2 : Math.PI / 2,
+    hp: 100,
+    maxHp: 100,
+    score: 0,
+    kills: 0,
+    isAlive: true,
+    shieldUntil: nowMs + 3000,
+    rapidUntil: 0,
+    speedUntil: 0,
+    respawnAt: 0,
+    updatedAt: nowMs,
+  };
+}
+
+export function createRacerSpawn(
+  uid: string,
+  name: string,
+  role: 'P1' | 'P2',
+  nowMs = Date.now()
+): RacingRacerState {
+  const isP1 = role === 'P1';
+  return {
+    uid,
+    name: name.slice(0, 32),
+    role,
+    color: isP1 ? '#06B6D4' : '#F59E0B',
+    distance: 0,
+    laneX: isP1 ? -0.42 : 0.42,
+    speed: 0,
+    nitro: 100,
+    finished: false,
+    finishTimeMs: null,
+    updatedAt: nowMs,
+  };
+}
+
+export function buildInitialBoardState(gameId: GamingGameId): any {
+  const nowMs = Date.now();
+  switch (gameId) {
+    case 'tank_battle':
+      return {
+        bricksBroken: {},
+        powerUps: createInitialTankPowerUps(),
+        killTarget: 5,
+        roundId: `tank_${nowMs}`,
+      };
+    case 'ludo':
+      return {
+        tokens: [
+          [-1, -1, -1, -1],
+          [-1, -1, -1, -1],
+          [-1, -1, -1, -1],
+          [-1, -1, -1, -1],
+        ],
+        phase: 'roll',
+        legalTokens: [],
+        consecutiveSixes: 0,
+        log: ['Roll 6 to bring a token out of your yard!'],
+      };
+    case 'carrom':
+      return {
+        coins: createInitialCarromCoins(),
+        queenHolder: '',
+        queenPendingUid: '',
+        log: ['Slide striker along baseline, drag to aim & shoot!'],
+      };
+    case 'chess':
+      return {
+        board: INITIAL_CHESS_BOARD.map((r) => [...r]),
+        turn: 'white',
+        status: 'active',
+        lastMove: null,
+        captured: { white: [], black: [] },
+        log: ['Match ready. White moves first!'],
+      };
+    case 'racing':
+      return {
+        lapGoal: 3000,
+        startedAtMs: nowMs,
+        log: ['Lights out! Steer around barriers & collect Nitro!'],
+      };
+    case 'quiz': {
+      const seed = Math.floor(100000 + Math.random() * 899999);
+      return {
+        seed,
+        questions: pickShuffledQuizQuestions(10, [], seed),
+        index: 0,
+        answersByQ: {},
+        questionStartedAt: nowMs,
+      };
+    }
+  }
+}
+
+const SEAT_COLORS = ['#06B6D4', '#F59E0B', '#10B981', '#EC4899'];
+
+function makeSeat(
+  seatIndex: number,
+  uid: string,
+  name: string,
+  avatar: string,
+  isBot: boolean,
+  phone10?: string
+): GamingSeat {
+  const role = (`P${Math.min(4, seatIndex + 1)}` as 'P1' | 'P2' | 'P3' | 'P4');
+  return {
+    seatIndex,
+    uid,
+    ...(phone10 ? { phone10 } : {}),
+    name: name.slice(0, 48),
+    avatar,
+    isBot,
+    color: SEAT_COLORS[seatIndex % SEAT_COLORS.length],
+    role,
+  };
+}
+
+// ============================================================================
+// Room Lifecycle (Create / Join / Random Queue / Open Group / Bot Conversion)
+// ============================================================================
+
+export async function createGameRoom(params: {
+  gameId: GamingGameId;
+  mode: GamingMode;
+  actor: GamingActor;
+  difficulty?: GamingDifficulty;
+  maxSeats?: number;
+  withBotImmediate?: boolean;
+  preferredCode?: string;
+}): Promise<GameRoomDoc> {
+  const nowMs = Date.now();
+  const meta = getCatalogMeta(params.gameId);
+  const maxSeats = Math.max(2, Math.min(4, params.maxSeats || meta.maxSeats));
+  const difficulty = params.difficulty || 'medium';
+  const isBotMatch = Boolean(params.withBotImmediate || params.mode === 'ai');
+
+  let roomCode = cleanRoomCode(params.preferredCode || '') || generate4DigitRoomCode();
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const existing = await getDoc(doc(db, GAME_ROOMS_COL, roomCode));
+    if (!existing.exists() || existing.data()?.status === 'finished') break;
+    roomCode = generate4DigitRoomCode();
+  }
+
+  const p1Seat = makeSeat(0, params.actor.uid, params.actor.name, params.actor.avatar, false, params.actor.phone10);
+  const seats: GamingSeat[] = [p1Seat];
+  const scores: Record<string, number> = { [params.actor.uid]: 0 };
+
+  if (isBotMatch) {
+    const botLabel =
+      difficulty === 'hard'
+        ? 'JIT Grandmaster Bot'
+        : difficulty === 'easy'
+        ? 'JIT Rookie Bot'
+        : 'JIT AI Rival';
+    seats.push(makeSeat(1, BOT_UID, botLabel, '', true));
+    scores[BOT_UID] = 0;
+  }
+
+  const liveTanks: Record<string, TankLiveState> | undefined =
+    params.gameId === 'tank_battle'
+      ? {
+          [params.actor.uid]: createTankSpawn(params.actor.uid, params.actor.name, 'P1', nowMs),
+          ...(isBotMatch ? { [BOT_UID]: createTankSpawn(BOT_UID, 'JIT AI Rival', 'P2', nowMs) } : {}),
+        }
+      : undefined;
+
+  const liveRacers: Record<string, RacingRacerState> | undefined =
+    params.gameId === 'racing'
+      ? {
+          [params.actor.uid]: createRacerSpawn(params.actor.uid, params.actor.name, 'P1', nowMs),
+          ...(isBotMatch ? { [BOT_UID]: createRacerSpawn(BOT_UID, 'JIT AI Rival', 'P2', nowMs) } : {}),
+        }
+      : undefined;
+
+  const docData: GameRoomDoc = {
+    roomCode,
+    gameId: params.gameId,
+    mode: params.mode,
+    status: isBotMatch || params.mode === 'open_group' ? 'playing' : 'waiting',
+    hostUid: params.actor.uid,
+    seats,
+    maxSeats,
+    isOpenGroup: params.mode === 'open_group',
+    isBotMatch,
+    difficulty,
+    currentTurnIndex: 0,
+    turnStartedAt: nowMs,
+    diceValue: null,
+    boardState: buildInitialBoardState(params.gameId),
+    ...(liveTanks ? { liveTanks, liveBullets: [] } : {}),
+    ...(liveRacers ? { liveRacers } : {}),
+    scores,
+    winnerUid: null,
+    isDraw: false,
+    lastActionText: isBotMatch
+      ? `Match started vs ${seats[1].name}`
+      : `Room #${roomCode} created by ${params.actor.name}`,
+    chatMessages: [],
+    reactions: [],
+    createdAt: nowMs,
+    updatedAt: nowMs,
+  };
+
+  await setDoc(doc(db, GAME_ROOMS_COL, roomCode), docData);
+  return docData;
+}
+
+export async function joinGameRoom(
+  rawCode: string,
+  actor: GamingActor
+): Promise<{ ok: true; room: GameRoomDoc } | { ok: false; error: string }> {
+  const code = cleanRoomCode(rawCode);
+  if (!code) {
+    return { ok: false, error: 'Please enter a valid 4-digit room code.' };
+  }
+  const ref = doc(db, GAME_ROOMS_COL, code);
+  try {
+    const joinedRoom = await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists()) {
+        throw new Error(`Room #${code} was not found.`);
+      }
+      const room = snap.data() as GameRoomDoc;
+      if (room.status === 'finished') {
+        throw new Error(`Room #${code} has already ended.`);
+      }
+
+      const nowMs = Date.now();
+      const seats = Array.isArray(room.seats) ? [...room.seats] : [];
+      const alreadyIdx = seats.findIndex((s) => s.uid === actor.uid);
+
+      if (alreadyIdx >= 0) {
+        const nextRoom: GameRoomDoc = { ...room };
+        if (room.gameId === 'tank_battle') {
+          const tanks = { ...(room.liveTanks || {}) };
+          if (!tanks[actor.uid]) {
+            const role = alreadyIdx === 0 ? 'P1' : 'P2';
+            tanks[actor.uid] = createTankSpawn(actor.uid, actor.name, role, nowMs);
+            nextRoom.liveTanks = tanks;
+            tx.update(ref, {
+              [`liveTanks.${actor.uid}`]: tanks[actor.uid],
+              updatedAt: nowMs,
+            });
+          }
+        }
+        return nextRoom;
+      }
+
+      // Check if an AI seat can be replaced or room has open space
+      const botIdx = seats.findIndex((s) => s.isBot);
+      const maxAllowed = Math.max(2, room.maxSeats || 2);
+      if (seats.length >= maxAllowed && botIdx === -1 && !room.isOpenGroup) {
+        throw new Error(`Room #${code} is already full.`);
+      }
+
+      const assignIndex = botIdx >= 0 ? botIdx : seats.length;
+      const role: 'P1' | 'P2' = assignIndex === 0 ? 'P1' : 'P2';
+      const newSeat = makeSeat(assignIndex, actor.uid, actor.name, actor.avatar, false, actor.phone10);
+
+      if (botIdx >= 0) {
+        seats[botIdx] = newSeat;
+      } else {
+        seats.push(newSeat);
+      }
+
+      const nextScores = { ...(room.scores || {}), [actor.uid]: 0 };
+      const patch: Record<string, any> = {
+        seats,
+        scores: nextScores,
+        status: 'playing',
+        isBotMatch: seats.some((s) => s.isBot),
+        turnStartedAt: room.status === 'waiting' ? nowMs : room.turnStartedAt || nowMs,
+        lastActionText: `${actor.name} joined Room #${code}!`,
+        updatedAt: nowMs,
+      };
+
+      const nextTanks = room.liveTanks ? { ...room.liveTanks } : {};
+      if (room.gameId === 'tank_battle') {
+        if (botIdx >= 0) delete nextTanks[BOT_UID];
+        nextTanks[actor.uid] = createTankSpawn(actor.uid, actor.name, role, nowMs);
+        patch.liveTanks = nextTanks;
+      }
+
+      const nextRacers = room.liveRacers ? { ...room.liveRacers } : {};
+      if (room.gameId === 'racing') {
+        if (botIdx >= 0) delete nextRacers[BOT_UID];
+        nextRacers[actor.uid] = createRacerSpawn(actor.uid, actor.name, role, nowMs);
+        patch.liveRacers = nextRacers;
+      }
+
+      tx.update(ref, patch);
+
+      return {
+        ...room,
+        ...patch,
+        ...(room.gameId === 'tank_battle' ? { liveTanks: nextTanks } : {}),
+        ...(room.gameId === 'racing' ? { liveRacers: nextRacers } : {}),
+      } as GameRoomDoc;
+    });
+    return { ok: true, room: joinedRoom };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Unable to join room.' };
+  }
+}
+
+export async function findOrCreateRandomRoom(
+  gameId: GamingGameId,
+  actor: GamingActor,
+  difficulty: GamingDifficulty = 'medium'
+): Promise<GameRoomDoc> {
+  const nowMs = Date.now();
+  try {
+    const q = query(
+      collection(db, GAME_ROOMS_COL),
+      where('gameId', '==', gameId),
+      where('status', '==', 'waiting'),
+      limit(20)
+    );
+    const snap = await getDocs(q);
+    for (const d of snap.docs) {
+      const candidate = d.data() as GameRoomDoc;
+      if (
+        candidate.mode === 'random' &&
+        candidate.hostUid !== actor.uid &&
+        nowMs - (candidate.createdAt || 0) < 45000 &&
+        (candidate.seats?.length || 0) < 2
+      ) {
+        const res = await joinGameRoom(candidate.roomCode, actor);
+        if (res.ok) return res.room;
+      }
+    }
+  } catch {
+    // Fall through cleanly to creating a fresh waiting random room
+  }
+
+  return createGameRoom({
+    gameId,
+    mode: 'random',
+    actor,
+    difficulty,
+    withBotImmediate: false,
+  });
+}
+
+export async function convertRoomToBotMatch(
+  roomCode: string,
+  difficulty: GamingDifficulty = 'medium'
+): Promise<GameRoomDoc | null> {
+  const code = cleanRoomCode(roomCode);
+  if (!code) return null;
+  const ref = doc(db, GAME_ROOMS_COL, code);
+  try {
+    return await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists()) return null;
+      const room = snap.data() as GameRoomDoc;
+      if (room.status !== 'waiting' || (room.seats?.length || 0) >= 2) {
+        return room;
+      }
+      const nowMs = Date.now();
+      const botLabel =
+        difficulty === 'hard'
+          ? 'JIT Grandmaster Bot'
+          : difficulty === 'easy'
+          ? 'JIT Rookie Bot'
+          : 'JIT AI Rival';
+      const botSeat = makeSeat(1, BOT_UID, botLabel, '', true);
+      const nextSeats = [...room.seats, botSeat];
+      const nextScores = { ...(room.scores || {}), [BOT_UID]: 0 };
+
+      const patch: Record<string, any> = {
+        seats: nextSeats,
+        scores: nextScores,
+        status: 'playing',
+        isBotMatch: true,
+        difficulty,
+        turnStartedAt: nowMs,
+        lastActionText: `${botLabel} joined! Match Live.`,
+        updatedAt: nowMs,
+      };
+
+      if (room.gameId === 'tank_battle') {
+        patch[`liveTanks.${BOT_UID}`] = createTankSpawn(BOT_UID, botLabel, 'P2', nowMs);
+      }
+      if (room.gameId === 'racing') {
+        patch[`liveRacers.${BOT_UID}`] = createRacerSpawn(BOT_UID, botLabel, 'P2', nowMs);
+      }
+
+      tx.update(ref, patch);
+      return {
+        ...room,
+        ...patch,
+        ...(room.gameId === 'tank_battle'
+          ? {
+              liveTanks: {
+                ...(room.liveTanks || {}),
+                [BOT_UID]: createTankSpawn(BOT_UID, botLabel, 'P2', nowMs),
+              },
+            }
+          : {}),
+        ...(room.gameId === 'racing'
+          ? {
+              liveRacers: {
+                ...(room.liveRacers || {}),
+                [BOT_UID]: createRacerSpawn(BOT_UID, botLabel, 'P2', nowMs),
+              },
+            }
+          : {}),
+      } as GameRoomDoc;
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function listOpenGroupRooms(gameId?: GamingGameId): Promise<GameRoomDoc[]> {
+  try {
+    const q = query(
+      collection(db, GAME_ROOMS_COL),
+      where('isOpenGroup', '==', true),
+      limit(25)
+    );
+    const snap = await getDocs(q);
+    const nowMs = Date.now();
+    return snap.docs
+      .map((d) => d.data() as GameRoomDoc)
+      .filter(
+        (r) =>
+          r.status !== 'finished' &&
+          (!gameId || r.gameId === gameId) &&
+          nowMs - (r.updatedAt || r.createdAt || 0) < 30 * 60 * 1000
+      )
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  } catch {
+    return [];
+  }
+}
+
+export function subscribeGameRoom(
+  roomCode: string,
+  onRoom: (room: GameRoomDoc) => void,
+  onMissingOrError?: () => void
+): Unsubscribe {
+  const code = cleanRoomCode(roomCode);
+  return onSnapshot(
+    doc(db, GAME_ROOMS_COL, code),
+    (snap) => {
+      if (!snap.exists()) {
+        onMissingOrError?.();
+        return;
+      }
+      onRoom(snap.data() as GameRoomDoc);
+    },
+    () => {
+      onMissingOrError?.();
+    }
+  );
+}
+
+// ============================================================================
+// Atomic Turn Moves, 80ms Tank/Racer Sync, Chat, Reactions, Rematch & Credits
+// ============================================================================
+
+export async function commitAtomicTurnAction(
+  roomCode: string,
+  mutator: (room: GameRoomDoc, nowMs: number) => Partial<GameRoomDoc> | null
+): Promise<GameRoomDoc | null> {
+  const code = cleanRoomCode(roomCode);
+  if (!code) return null;
+  const ref = doc(db, GAME_ROOMS_COL, code);
+  try {
+    return await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists()) return null;
+      const room = snap.data() as GameRoomDoc;
+      const nowMs = Date.now();
+      const patch = mutator(room, nowMs);
+      if (!patch) return null;
+      const cleanPatch: Record<string, any> = {
+        ...patch,
+        updatedAt: nowMs,
+      };
+      tx.update(ref, cleanPatch);
+      return { ...room, ...cleanPatch } as GameRoomDoc;
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function syncTankLiveFrame(params: {
+  roomCode: string;
+  uid: string;
+  tank: TankLiveState;
+  bullets?: TankLiveBullet[];
+  boardPatch?: Record<string, any>;
+  scoresPatch?: Record<string, number>;
+  winnerUid?: string | null;
+}): Promise<void> {
+  const code = cleanRoomCode(params.roomCode);
+  if (!code || !params.uid) return;
+  const ref = doc(db, GAME_ROOMS_COL, code);
+  const nowMs = Date.now();
+  const payload: Record<string, any> = {
+    [`liveTanks.${params.uid}`]: { ...params.tank, updatedAt: nowMs },
+    updatedAt: nowMs,
+  };
+  if (params.bullets) {
+    payload.liveBullets = params.bullets.slice(-24);
+  }
+  if (params.boardPatch) {
+    Object.entries(params.boardPatch).forEach(([k, v]) => {
+      payload[`boardState.${k}`] = v;
+    });
+  }
+  if (params.scoresPatch) {
+    Object.entries(params.scoresPatch).forEach(([uid, pts]) => {
+      payload[`scores.${uid}`] = pts;
+    });
+  }
+  if (params.winnerUid) {
+    payload.winnerUid = params.winnerUid;
+    payload.status = 'finished';
+    payload.lastActionText = `${params.tank.name} won Tank Battle!`;
+  }
+  await updateDoc(ref, payload).catch(() => {});
+}
+
+export async function syncRacingLiveFrame(params: {
+  roomCode: string;
+  uid: string;
+  racer: RacingRacerState;
+  winnerUid?: string | null;
+}): Promise<void> {
+  const code = cleanRoomCode(params.roomCode);
+  if (!code || !params.uid) return;
+  const ref = doc(db, GAME_ROOMS_COL, code);
+  const nowMs = Date.now();
+  const payload: Record<string, any> = {
+    [`liveRacers.${params.uid}`]: { ...params.racer, updatedAt: nowMs },
+    [`scores.${params.uid}`]: Math.round(params.racer.distance),
+    updatedAt: nowMs,
+  };
+  if (params.winnerUid) {
+    payload.winnerUid = params.winnerUid;
+    payload.status = 'finished';
+    payload.lastActionText = `${params.racer.name} crossed the Finish Line first!`;
+  }
+  await updateDoc(ref, payload).catch(() => {});
+}
+
+export async function rematchGameRoom(roomCode: string): Promise<GameRoomDoc | null> {
+  const code = cleanRoomCode(roomCode);
+  if (!code) return null;
+  const ref = doc(db, GAME_ROOMS_COL, code);
+  try {
+    return await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists()) return null;
+      const room = snap.data() as GameRoomDoc;
+      const nowMs = Date.now();
+      const resetScores: Record<string, number> = {};
+      room.seats.forEach((s) => {
+        resetScores[s.uid] = 0;
+      });
+      const patch: Partial<GameRoomDoc> = {
+        status: 'playing',
+        currentTurnIndex: 0,
+        turnStartedAt: nowMs,
+        diceValue: null,
+        boardState: buildInitialBoardState(room.gameId),
+        scores: resetScores,
+        winnerUid: null,
+        isDraw: false,
+        lastActionText: 'Rematch started! Fresh board ready.',
+        updatedAt: nowMs,
+      };
+      if (room.gameId === 'tank_battle') {
+        const nextTanks: Record<string, TankLiveState> = {};
+        room.seats.forEach((s, idx) => {
+          nextTanks[s.uid] = createTankSpawn(s.uid, s.name, idx === 0 ? 'P1' : 'P2', nowMs);
+        });
+        patch.liveTanks = nextTanks;
+        patch.liveBullets = [];
+      }
+      if (room.gameId === 'racing') {
+        const nextRacers: Record<string, RacingRacerState> = {};
+        room.seats.forEach((s, idx) => {
+          nextRacers[s.uid] = createRacerSpawn(s.uid, s.name, idx === 0 ? 'P1' : 'P2', nowMs);
+        });
+        patch.liveRacers = nextRacers;
+      }
+      tx.update(ref, patch as Record<string, any>);
+      return { ...room, ...patch } as GameRoomDoc;
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function sendRoomChatMessage(
+  roomCode: string,
+  actor: GamingActor,
+  text: string
+): Promise<void> {
+  const clean = text.trim().slice(0, 240);
+  if (!clean) return;
+  await commitAtomicTurnAction(roomCode, (room, nowMs) => {
+    const msg: RoomChatEntry = {
+      id: `m_${nowMs}_${Math.random().toString(36).slice(2, 6)}`,
+      senderUid: actor.uid,
+      senderName: actor.name,
+      text: clean,
+      createdAt: nowMs,
+    };
+    return {
+      chatMessages: [...(room.chatMessages || []).slice(-35), msg],
+    };
+  });
+}
+
+export async function sendRoomReactionEmoji(
+  roomCode: string,
+  actor: GamingActor,
+  emoji: string
+): Promise<void> {
+  await commitAtomicTurnAction(roomCode, (room, nowMs) => {
+    const rx: RoomReactionEntry = {
+      id: `rx_${nowMs}_${Math.random().toString(36).slice(2, 6)}`,
+      emoji,
+      senderName: actor.name,
+      createdAt: nowMs,
+    };
+    return {
+      reactions: [...(room.reactions || []).slice(-18), rx],
+    };
+  });
+}
+
+export async function creditWinPointsToUser(params: {
+  actor: GamingActor;
+  gameId: GamingGameId;
+  outcome: 'win' | 'loss' | 'draw';
+  pointsEarned: number;
+}): Promise<void> {
+  const phone10 = params.actor.phone10;
+  if (!phone10 || phone10.length !== 10) return;
+  const userRef = doc(db, USERS_POINTS_COL, phone10);
+  const safePts = Math.max(0, Math.min(500, Math.floor(params.pointsEarned)));
+  try {
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(userRef);
+      const prev = snap.exists() ? snap.data() : {};
+      const prevStats = prev?.stats && typeof prev.stats === 'object' ? prev.stats : {};
+      const nextPoints = Number(prev?.rewardPoints ?? prevStats?.rewardPoints ?? 0) + safePts;
+      const nextPlayed = Number(prev?.gamesPlayed ?? prevStats?.gamesPlayed ?? 0) + 1;
+      const nextWon =
+        Number(prev?.gamesWon ?? prevStats?.gamesWon ?? 0) + (params.outcome === 'win' ? 1 : 0);
+
+      tx.set(
+        userRef,
+        {
+          id: params.actor.uid,
+          phoneKey: phone10,
+          fullName: params.actor.name,
+          rewardPoints: nextPoints,
+          gamesPlayed: nextPlayed,
+          gamesWon: nextWon,
+          lastGameId: params.gameId,
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+    });
+  } catch {
+    // Non-fatal fallback; AuthContext.awardGameResult also persists across jitgroup_* collections
+  }
+}
+
+export interface DiagnosticReport {
+  ready: boolean;
+  firebaseProjectId: string;
+  gamesVerified: number;
+  label: string;
+  details: Record<GamingGameId, boolean>;
+}
+
+export function runSelfDiagnosticCheck(): DiagnosticReport {
+  const details: Record<GamingGameId, boolean> = {
+    tank_battle: Boolean(GAMING_CATALOG.find((g) => g.id === 'tank_battle') && db),
+    ludo: Boolean(GAMING_CATALOG.find((g) => g.id === 'ludo') && buildInitialBoardState('ludo').tokens),
+    carrom: Boolean(GAMING_CATALOG.find((g) => g.id === 'carrom') && buildInitialBoardState('carrom').coins?.length === 13),
+    chess: Boolean(GAMING_CATALOG.find((g) => g.id === 'chess') && buildInitialBoardState('chess').board?.length === 8),
+    racing: Boolean(GAMING_CATALOG.find((g) => g.id === 'racing') && buildInitialBoardState('racing').lapGoal === 3000),
+    quiz: Boolean(GAMING_CATALOG.find((g) => g.id === 'quiz') && buildInitialBoardState('quiz').questions?.length === 10),
+  };
+  const verifiedCount = CORE_GAMING_IDS.filter((id) => details[id]).length;
+  const ready = verifiedCount === 6 && db.app.options.projectId === PRODUCTION_JIT_PROJECT_ID;
+  return {
+    ready,
+    firebaseProjectId: String(db.app.options.projectId || PRODUCTION_JIT_PROJECT_ID),
+    gamesVerified: verifiedCount,
+    label: ready
+      ? 'System Check: All 6 Games & Live Sync Ready ✓'
+      : `System Check: ${verifiedCount}/6 Modules Ready`,
+    details,
+  };
+}

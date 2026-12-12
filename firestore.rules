@@ -67,6 +67,13 @@ service cloud.firestore {
       allow delete: if isValidExistingDoc(userId);
     }
 
+    match /users/{userId} {
+      allow get: if isValidDocId(userId);
+      allow list: if isBoundedQuery();
+      allow create, update: if isValidDocWrite(userId);
+      allow delete: if isValidExistingDoc(userId);
+    }
+
     // 5. Phone Lookup Index
     match /jitgroup_phone_index/{phoneKey} {
       allow get: if isValidDocId(phoneKey);
@@ -106,8 +113,29 @@ service cloud.firestore {
       allow delete: if isValidExistingDoc(profileId);
     }
 
-    // 10. Real-Time Multiplayer Game Rooms (/jitgroup_games)
+    // 10. Real-Time Multiplayer Game Rooms (/jitgroup_games & /game_rooms)
     match /jitgroup_games/{roomCode} {
+      allow get: if isValidDocId(roomCode);
+      allow list: if isBoundedQuery();
+      allow create, update: if isValidDocWrite(roomCode);
+      allow delete: if isValidExistingDoc(roomCode);
+
+      match /voice_peers/{peerId} {
+        allow get: if isValidDocId(roomCode) && isValidDocId(peerId);
+        allow list: if isValidDocId(roomCode) && isBoundedQuery();
+        allow create, update: if isValidDocId(roomCode) && isValidDocWrite(peerId);
+        allow delete: if isValidDocId(roomCode) && isValidExistingDoc(peerId);
+      }
+
+      match /voice_signals/{signalId} {
+        allow get: if isValidDocId(roomCode) && isValidDocId(signalId);
+        allow list: if isValidDocId(roomCode) && isBoundedQuery();
+        allow create, update: if isValidDocId(roomCode) && isValidDocWrite(signalId);
+        allow delete: if isValidDocId(roomCode) && isValidExistingDoc(signalId);
+      }
+    }
+
+    match /game_rooms/{roomCode} {
       allow get: if isValidDocId(roomCode);
       allow list: if isBoundedQuery();
       allow create, update: if isValidDocWrite(roomCode);

@@ -770,6 +770,10 @@
       "schema": { "$ref": "#/entities/GameRoom" },
       "description": "Real-time 4-digit code multiplayer rooms synced via Firestore."
     },
+    "/game_rooms/{roomCode}": {
+      "schema": { "$ref": "#/entities/GameRoom" },
+      "description": "Unified real-time JIT Gaming Arena rooms synced via Firestore."
+    },
     "/matchmakingQueue/{ticketId}": {
       "schema": { "$ref": "#/entities/MatchmakingQueueEntry" },
       "description": "Real-time random matchmaking queue entries paired transactionally into shared game rooms."

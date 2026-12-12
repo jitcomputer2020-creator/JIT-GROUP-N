@@ -228,18 +228,38 @@ export const GameLogo: React.FC<GameLogoProps> = ({ gameId, size = 'md', classNa
               </linearGradient>
             </defs>
             <rect width="64" height="64" rx="14" fill="url(#tankBg)" />
-            {/* Capture Flag at Top-Right */}
             <line x1="47" y1="11" x2="47" y2="27" stroke="#F8FAFC" strokeWidth="2.2" strokeLinecap="round" />
             <polygon points="48,11 58,15 48,19" fill="#F59E0B" />
-            {/* Tank Treads */}
             <rect x="14" y="24" width="7" height="28" rx="3" fill="#334155" stroke="#64748B" strokeWidth="1.2" />
             <rect x="37" y="24" width="7" height="28" rx="3" fill="#334155" stroke="#64748B" strokeWidth="1.2" />
-            {/* Tank Hull */}
             <rect x="19" y="26" width="20" height="24" rx="5" fill="#10B981" stroke="#A7F3D0" strokeWidth="1.5" />
-            {/* Tank Turret & Cannon */}
             <rect x="27" y="13" width="4" height="19" rx="2" fill="#E2E8F0" />
             <circle cx="29" cy="37" r="7.5" fill="#047857" stroke="#D1FAE5" strokeWidth="1.8" />
             <circle cx="29" cy="37" r="2.8" fill="#FDE047" />
+          </svg>
+        </div>
+      );
+
+    case 'racing':
+    default:
+      return (
+        <div className={`${dims} ${className} rounded-2xl overflow-hidden shadow-sm border border-sky-400/50 shrink-0`}>
+          <svg viewBox="0 0 64 64" className="w-full h-full" aria-hidden="true">
+            <defs>
+              <linearGradient id="raceBg" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stopColor="#0284C7" />
+                <stop offset="100%" stopColor="#1E1B4B" />
+              </linearGradient>
+            </defs>
+            <rect width="64" height="64" rx="14" fill="url(#raceBg)" />
+            <path d="M10 46 Q32 22 54 18" fill="none" stroke="#38BDF8" strokeWidth="10" strokeLinecap="round" opacity="0.28" />
+            <rect x="23" y="16" width="18" height="32" rx="6" fill="#06B6D4" stroke="#E0F2FE" strokeWidth="1.8" />
+            <rect x="26" y="22" width="12" height="8" rx="2" fill="#0F172A" />
+            <rect x="20" y="21" width="3.5" height="8" rx="1.5" fill="#0F172A" />
+            <rect x="40.5" y="21" width="3.5" height="8" rx="1.5" fill="#0F172A" />
+            <rect x="20" y="38" width="3.5" height="8" rx="1.5" fill="#0F172A" />
+            <rect x="40.5" y="38" width="3.5" height="8" rx="1.5" fill="#0F172A" />
+            <polygon points="32,49 28,58 32,55 36,58" fill="#F59E0B" />
           </svg>
         </div>
       );
