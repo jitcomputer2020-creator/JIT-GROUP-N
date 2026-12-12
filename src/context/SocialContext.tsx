@@ -1,3 +1,4 @@
+// @LOCKED-CORE: DO NOT MODIFY EXISTING LOGIC OR LAYOUT
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
