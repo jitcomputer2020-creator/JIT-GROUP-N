@@ -52,29 +52,49 @@ export function useGameRoom({
       setRoom(null);
       return;
     }
-    const unsub = subscribeGameRoom(
-      roomCode,
-      (nextRoom) => {
-        roomRef.current = nextRoom;
-        setRoom(nextRoom);
-      },
-      () => {
+    let isMounted = true;
+    let unsub: (() => void) | null = null;
+    try {
+      unsub = subscribeGameRoom(
+        roomCode,
+        (nextRoom) => {
+          if (!isMounted) return;
+          roomRef.current = nextRoom;
+          setRoom(nextRoom);
+        },
+        () => {
+          if (!isMounted) return;
+          roomRef.current = null;
+          setRoom(null);
+          onRoomClosedRef.current?.();
+        }
+      );
+    } catch {
+      if (isMounted) {
         roomRef.current = null;
         setRoom(null);
-        onRoomClosedRef.current?.();
       }
-    );
-    return () => unsub();
+    }
+    return () => {
+      isMounted = false;
+      try {
+        unsub?.();
+      } catch {
+        // Ignore teardown errors on stale Firestore listeners
+      }
+    };
   }, [roomCode]);
 
   const activeCode = room?.roomCode || '';
   const activeStatus = room?.status || '';
-  const activeTurnIndex = room?.currentTurnIndex ?? 0;
+  const safeSeats = Array.isArray(room?.seats) ? room.seats : [];
+  const activeTurnIndex =
+    safeSeats.length > 0 ? Math.min(safeSeats.length - 1, Math.max(0, room?.currentTurnIndex ?? 0)) : 0;
   const activeTurnStartedAt = room?.turnStartedAt ?? 0;
   const activeDice = room?.diceValue ?? null;
   const activeGameId = room?.gameId || 'tank_battle';
   const activeHostUid = room?.hostUid || '';
-  const activeSeat = room?.seats?.[activeTurnIndex];
+  const activeSeat = safeSeats[activeTurnIndex];
   const isCurrentSeatBot = Boolean(activeSeat?.isBot);
   const activeSeatUid = activeSeat?.uid || '';
   const isTurnBasedGame = Boolean(room && getCatalogMeta(room.gameId).turnBased);

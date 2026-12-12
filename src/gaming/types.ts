@@ -223,6 +223,7 @@ export interface GameRoomDoc {
   boardState: any;
   liveTanks?: Record<string, TankLiveState>;
   liveBullets?: TankLiveBullet[];
+  liveBulletsByUid?: Record<string, TankLiveBullet[]>;
   liveRacers?: Record<string, RacingRacerState>;
   scores: Record<string, number>;
   winnerUid: string | null;

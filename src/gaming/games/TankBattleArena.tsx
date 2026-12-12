@@ -3,11 +3,12 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * Tank Battle — Real-Time 2-Player Arena
- * - Stores & syncs `liveTanks.{uid}` and `liveBullets[]` in `game_rooms/{roomCode}` every 80ms
- * - P1 (Host) spawns at SOUTH BASE (Cyan), P2 (Opponent/Bot) spawns at NORTH BASE (Gold)
- * - Renders ALL tanks in `liveTanks` on both main canvas & top-right minimap (`Live Sync: 2/2 Tanks Active`)
- * - 4 Enemy AI Patrol Bots target P1 & P2 equally by nearest Euclidean distance
- * - Supports WASD / Arrows + Space AND responsive touch Joystick + Fire button + Power-ups (Shield, Rapid, Speed)
+ * - Responsive viewport fit (`calc(100dvh - 130px)`) with `object-contain` so NORTH BASE (P2),
+ *   SOUTH BASE (P1), HUD, and mobile controls are 100% visible without scrolling on PC & mobile.
+ * - Auto-focuses on match start so WASD / Arrow Keys / Space work immediately without clicking.
+ * - Writes `liveTanks.{uid}` and `liveBulletsByUid.{uid}` every ~80ms to `game_rooms/{roomCode}`.
+ * - Smoothly interpolates opponent tank & extrapolates opponent bullets at 60 FPS.
+ * - Balanced AI Patrol Bots: max 2 bots total, evenly split (`ebot_1` -> P1, `ebot_2` -> P2).
  */
 
 import React, { useEffect, useRef, useState } from 'react';
@@ -36,6 +37,9 @@ const SYNC_INTERVAL_MS = 80;
 
 interface EnemyBot {
   id: string;
+  targetRole: 'P1' | 'P2';
+  homeX: number;
+  homeY: number;
   x: number;
   y: number;
   angle: number;
@@ -77,12 +81,35 @@ const RIVER_SEGMENTS: Array<{ x: number; y: number; w: number; h: number }> = [
   { x: 1400, y: 572, w: 200, h: 56 },
 ];
 
+// Max 2 balanced enemy bots total: 1 targets P1 (South), 1 targets P2 (North)
 function createInitialEnemyBots(): EnemyBot[] {
   return [
-    { id: 'ebot_1', x: 240, y: 260, angle: Math.PI / 2, hp: 60, alive: true, respawnAt: 0, lastShotAt: 0 },
-    { id: 'ebot_2', x: 1360, y: 260, angle: Math.PI / 2, hp: 60, alive: true, respawnAt: 0, lastShotAt: 0 },
-    { id: 'ebot_3', x: 240, y: 940, angle: -Math.PI / 2, hp: 60, alive: true, respawnAt: 0, lastShotAt: 0 },
-    { id: 'ebot_4', x: 1360, y: 940, angle: -Math.PI / 2, hp: 60, alive: true, respawnAt: 0, lastShotAt: 0 },
+    {
+      id: 'ebot_1',
+      targetRole: 'P1',
+      homeX: 250,
+      homeY: 940,
+      x: 250,
+      y: 940,
+      angle: -Math.PI / 2,
+      hp: 60,
+      alive: true,
+      respawnAt: 0,
+      lastShotAt: 0,
+    },
+    {
+      id: 'ebot_2',
+      targetRole: 'P2',
+      homeX: 1350,
+      homeY: 260,
+      x: 1350,
+      y: 260,
+      angle: Math.PI / 2,
+      hp: 60,
+      alive: true,
+      respawnAt: 0,
+      lastShotAt: 0,
+    },
   ];
 }
 
@@ -90,12 +117,56 @@ function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
 }
 
-function circleIntersectsRect(cx: number, cy: number, cr: number, rx: number, ry: number, rw: number, rh: number): boolean {
+function lerpAngle(a: number, b: number, t: number): number {
+  let diff = ((b - a + Math.PI) % (Math.PI * 2)) - Math.PI;
+  if (diff < -Math.PI) diff += Math.PI * 2;
+  return a + diff * t;
+}
+
+function circleIntersectsRect(
+  cx: number,
+  cy: number,
+  cr: number,
+  rx: number,
+  ry: number,
+  rw: number,
+  rh: number
+): boolean {
   const nearestX = clamp(cx, rx, rx + rw);
   const nearestY = clamp(cy, ry, ry + rh);
   const dx = cx - nearestX;
   const dy = cy - nearestY;
   return dx * dx + dy * dy < cr * cr;
+}
+
+function sanitizeTankState(
+  raw: Partial<TankLiveState> | null | undefined,
+  fallbackUid: string,
+  fallbackRole: 'P1' | 'P2'
+): TankLiveState | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const uid = String(raw.uid || fallbackUid || '').trim();
+  if (!uid) return null;
+  const isP1 = (raw.role || fallbackRole) === 'P1';
+  return {
+    uid,
+    name: String(raw.name || 'Player').slice(0, 32),
+    role: isP1 ? 'P1' : 'P2',
+    color: String(raw.color || (isP1 ? '#06B6D4' : '#F59E0B')),
+    x: Number.isFinite(raw.x) ? Number(raw.x) : 800,
+    y: Number.isFinite(raw.y) ? Number(raw.y) : isP1 ? 1120 : 80,
+    angle: Number.isFinite(raw.angle) ? Number(raw.angle) : isP1 ? -Math.PI / 2 : Math.PI / 2,
+    hp: Number.isFinite(raw.hp) ? Number(raw.hp) : 100,
+    maxHp: Number.isFinite(raw.maxHp) ? Number(raw.maxHp) : 100,
+    score: Number.isFinite(raw.score) ? Number(raw.score) : 0,
+    kills: Number.isFinite(raw.kills) ? Number(raw.kills) : 0,
+    isAlive: typeof raw.isAlive === 'boolean' ? raw.isAlive : true,
+    shieldUntil: Number(raw.shieldUntil || 0),
+    rapidUntil: Number(raw.rapidUntil || 0),
+    speedUntil: Number(raw.speedUntil || 0),
+    respawnAt: Number(raw.respawnAt || 0),
+    updatedAt: Number(raw.updatedAt || Date.now()),
+  };
 }
 
 interface TankBattleArenaProps {
@@ -109,23 +180,35 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
   actor,
   onMatchFinish,
 }) => {
+  const arenaRootRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const roomRef = useRef<GameRoomDoc>(room);
   roomRef.current = room;
 
+  const safeSeats = Array.isArray(room.seats) ? room.seats.filter((s) => s && s.uid) : [];
   const isHost = room.hostUid === actor.uid;
-  const mySeatIdx = Math.max(0, room.seats.findIndex((s) => s.uid === actor.uid));
+  const mySeatIdx = Math.max(0, safeSeats.findIndex((s) => s.uid === actor.uid));
   const myRole: 'P1' | 'P2' = mySeatIdx === 0 ? 'P1' : 'P2';
+  const opponentSeat = safeSeats.find((s) => s.uid !== actor.uid);
 
   const localTankRef = useRef<TankLiveState>(
-    room.liveTanks?.[actor.uid] || createTankSpawn(actor.uid, actor.name, myRole)
+    sanitizeTankState(room.liveTanks?.[actor.uid], actor.uid, myRole) ||
+      createTankSpawn(actor.uid, actor.name, myRole)
   );
   const botTankRef = useRef<TankLiveState>(
-    room.liveTanks?.[BOT_UID] || createTankSpawn(BOT_UID, room.seats[1]?.name || 'JIT AI Rival', 'P2')
+    sanitizeTankState(room.liveTanks?.[BOT_UID], BOT_UID, 'P2') ||
+      createTankSpawn(BOT_UID, opponentSeat?.name || 'JIT AI Rival', 'P2')
   );
-  const remoteTanksRef = useRef<Record<string, TankLiveState>>(room.liveTanks || {});
+
+  // Latest Firestore target states + smoothed 60fps interpolated copies
+  const remoteTanksTargetRef = useRef<Record<string, TankLiveState>>({});
+  const smoothedRemoteTanksRef = useRef<Record<string, TankLiveState>>({});
+
+  // Local shooter bullets vs live simulated remote bullets (per-uid channels)
   const localBulletsRef = useRef<TankLiveBullet[]>([]);
-  const remoteBulletsRef = useRef<TankLiveBullet[]>(room.liveBullets || []);
+  const remoteBulletsSimRef = useRef<Map<string, TankLiveBullet>>(new Map());
+  const seenRemoteHitsRef = useRef<Set<string>>(new Set());
+
   const enemyBotsRef = useRef<EnemyBot[]>(createInitialEnemyBots());
   const brokenBricksRef = useRef<Record<string, boolean>>(room.boardState?.bricksBroken || {});
   const powerUpsRef = useRef<TankPowerUpItem[]>(
@@ -155,7 +238,7 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
     rapidLeftSec: number;
     speedLeftSec: number;
   }>({
-    tanksList: Object.values(room.liveTanks || {}),
+    tanksList: Object.values(room.liveTanks || {}).filter(Boolean),
     myHp: 100,
     myKills: 0,
     shieldLeftSec: 0,
@@ -163,43 +246,114 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
     speedLeftSec: 0,
   });
 
-  // Reset local refs when a rematch starts a new roundId
+  // Auto-focus the game arena on match start so WASD / Arrow Keys / Space respond immediately
+  useEffect(() => {
+    const focusTimer = window.setTimeout(() => {
+      arenaRootRef.current?.focus({ preventScroll: true });
+    }, 40);
+    return () => window.clearTimeout(focusTimer);
+  }, [room.roomCode, room.status]);
+
+  // Reset local state cleanly on new round / rematch
   const roundId = String(room.boardState?.roundId || '');
   useEffect(() => {
     finishReportedRef.current = false;
     localTankRef.current = createTankSpawn(actor.uid, actor.name, myRole);
-    botTankRef.current = createTankSpawn(BOT_UID, room.seats[1]?.name || 'JIT AI Rival', 'P2');
+    botTankRef.current = createTankSpawn(
+      BOT_UID,
+      roomRef.current?.seats?.[1]?.name || 'JIT AI Rival',
+      'P2'
+    );
     localBulletsRef.current = [];
+    remoteBulletsSimRef.current.clear();
+    seenRemoteHitsRef.current.clear();
+    smoothedRemoteTanksRef.current = {};
     enemyBotsRef.current = createInitialEnemyBots();
     brokenBricksRef.current = {};
     powerUpsRef.current = createInitialTankPowerUps();
   }, [roundId, actor.uid, actor.name, myRole]);
 
-  // Keep latest remote tanks/bullets/bricks synced from Firestore snapshot
+  // Ingest live Firestore snapshot updates safely (no undefined slot crashes)
   useEffect(() => {
-    if (room.liveTanks) {
-      remoteTanksRef.current = room.liveTanks;
-      const serverSelf = room.liveTanks[actor.uid];
-      if (serverSelf && serverSelf.kills > localTankRef.current.kills) {
-        localTankRef.current.kills = serverSelf.kills;
-        localTankRef.current.score = serverSelf.score;
+    const rawTanks = room.liveTanks && typeof room.liveTanks === 'object' ? room.liveTanks : {};
+    const nextTargets: Record<string, TankLiveState> = {};
+
+    Object.entries(rawTanks).forEach(([key, val]) => {
+      const seatMatch = safeSeats.find((s) => s.uid === key);
+      const fallbackRole: 'P1' | 'P2' =
+        seatMatch && safeSeats.indexOf(seatMatch) === 0 ? 'P1' : 'P2';
+      const clean = sanitizeTankState(val, key, fallbackRole);
+      if (!clean) return;
+      nextTargets[clean.uid] = clean;
+
+      if (clean.uid === actor.uid) {
+        if (clean.kills > localTankRef.current.kills) {
+          localTankRef.current.kills = clean.kills;
+          localTankRef.current.score = Math.max(localTankRef.current.score, clean.score);
+        }
+      } else if (!smoothedRemoteTanksRef.current[clean.uid]) {
+        smoothedRemoteTanksRef.current[clean.uid] = { ...clean };
       }
+    });
+    remoteTanksTargetRef.current = nextTargets;
+
+    // Collect bullets from per-uid channels (plus legacy liveBullets array if any)
+    const nowMs = Date.now();
+    const incomingBullets: TankLiveBullet[] = [];
+    if (room.liveBulletsByUid && typeof room.liveBulletsByUid === 'object') {
+      Object.values(room.liveBulletsByUid).forEach((arr) => {
+        if (Array.isArray(arr)) {
+          arr.forEach((b) => {
+            if (b && b.id && Number.isFinite(b.x) && Number.isFinite(b.y)) {
+              incomingBullets.push(b);
+            }
+          });
+        }
+      });
     }
     if (Array.isArray(room.liveBullets)) {
-      remoteBulletsRef.current = room.liveBullets;
+      room.liveBullets.forEach((b) => {
+        if (b && b.id && Number.isFinite(b.x) && Number.isFinite(b.y)) {
+          incomingBullets.push(b);
+        }
+      });
     }
-    if (room.boardState?.bricksBroken) {
-      brokenBricksRef.current = { ...brokenBricksRef.current, ...room.boardState.bricksBroken };
+
+    const activeRemoteIds = new Set<string>();
+    incomingBullets.forEach((b) => {
+      if (b.ownerUid === actor.uid) return;
+      if (isHost && room.isBotMatch && b.ownerUid === BOT_UID) return;
+      if (nowMs - (b.createdAt || 0) > 2200) return;
+      activeRemoteIds.add(b.id);
+      if (!remoteBulletsSimRef.current.has(b.id) && !seenRemoteHitsRef.current.has(b.id)) {
+        remoteBulletsSimRef.current.set(b.id, { ...b });
+      }
+    });
+
+    // Prune bullets removed by their owner or expired
+    Array.from(remoteBulletsSimRef.current.keys()).forEach((id) => {
+      const simB = remoteBulletsSimRef.current.get(id);
+      if (!simB || nowMs - (simB.createdAt || 0) > 2200) {
+        remoteBulletsSimRef.current.delete(id);
+      }
+    });
+
+    if (room.boardState?.bricksBroken && typeof room.boardState.bricksBroken === 'object') {
+      brokenBricksRef.current = {
+        ...brokenBricksRef.current,
+        ...room.boardState.bricksBroken,
+      };
     }
     if (Array.isArray(room.boardState?.powerUps)) {
       powerUpsRef.current = room.boardState.powerUps;
     }
+
     if (room.status === 'finished' && room.winnerUid && !finishReportedRef.current) {
       finishReportedRef.current = true;
       const won = room.winnerUid === actor.uid;
       const winnerName =
-        room.seats.find((s) => s.uid === room.winnerUid)?.name ||
-        room.liveTanks?.[room.winnerUid]?.name ||
+        safeSeats.find((s) => s.uid === room.winnerUid)?.name ||
+        nextTargets[room.winnerUid]?.name ||
         'Winner';
       onMatchFinish(
         won ? 'win' : 'loss',
@@ -207,11 +361,11 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
         won ? 60 : 15
       );
     }
-  }, [room, actor.uid, onMatchFinish]);
+  }, [room, actor.uid, isHost, onMatchFinish]);
 
   const fireWeapon = (shooter: TankLiveState, nowMs: number) => {
-    if (!shooter.isAlive) return;
-    const cooldown = shooter.rapidUntil > nowMs ? 180 : 380;
+    if (!shooter || !shooter.isAlive) return;
+    const cooldown = shooter.rapidUntil > nowMs ? 180 : 360;
     const lastRef = shooter.uid === actor.uid ? lastShotAtRef : lastBotTankShotAtRef;
     if (nowMs - lastRef.current < cooldown) return;
     lastRef.current = nowMs;
@@ -220,7 +374,7 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
     const bullet: TankLiveBullet = {
       id: `blt_${shooter.uid}_${nowMs}_${Math.random().toString(36).slice(2, 5)}`,
       ownerUid: shooter.uid,
-      color: shooter.color,
+      color: shooter.color || '#FDE047',
       x: Number((shooter.x + Math.cos(shooter.angle) * muzzleDist).toFixed(1)),
       y: Number((shooter.y + Math.sin(shooter.angle) * muzzleDist).toFixed(1)),
       vx: Number((Math.cos(shooter.angle) * BULLET_SPEED).toFixed(1)),
@@ -230,12 +384,13 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
     localBulletsRef.current = [...localBulletsRef.current.slice(-16), bullet];
   };
 
-  // Keyboard listeners
+  // Global keyboard listeners (work immediately without needing canvas click)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
       if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space', ' '].includes(e.key)) {
-        const tag = (e.target as HTMLElement | null)?.tagName;
-        if (tag !== 'INPUT' && tag !== 'TEXTAREA') e.preventDefault();
+        e.preventDefault();
       }
       keysRef.current[e.key.toLowerCase()] = true;
       if (e.key === ' ' || e.code === 'Space') {
@@ -245,15 +400,20 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
     const onKeyUp = (e: KeyboardEvent) => {
       keysRef.current[e.key.toLowerCase()] = false;
     };
+    const onBlur = () => {
+      keysRef.current = {};
+    };
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
     };
-  }, []);
+  }, [actor.uid]);
 
-  // Periodic 80ms Firestore `liveTanks.{uid}` + `liveBullets[]` sync
+  // Periodic ~80ms Firestore `liveTanks.{uid}` + `liveBulletsByUid.{uid}` sync
   useEffect(() => {
     if (room.status === 'finished') return;
     const interval = window.setInterval(() => {
@@ -262,15 +422,11 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
       const nowMs = Date.now();
       const myTank = localTankRef.current;
       const myBullets = localBulletsRef.current.filter((b) => nowMs - b.createdAt < 2100);
-      const otherBullets = (liveRoom.liveBullets || []).filter(
-        (b) => b.ownerUid !== actor.uid && (!liveRoom.isBotMatch || b.ownerUid !== BOT_UID) && nowMs - b.createdAt < 2100
-      );
-      const mergedBullets = [...otherBullets, ...myBullets].slice(-24);
 
       const winnerUid =
         myTank.kills >= KILL_TARGET
           ? actor.uid
-          : liveRoom.isBotMatch && botTankRef.current.kills >= KILL_TARGET
+          : isHost && liveRoom.isBotMatch && botTankRef.current.kills >= KILL_TARGET
           ? BOT_UID
           : null;
 
@@ -278,11 +434,15 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
         roomCode: liveRoom.roomCode,
         uid: actor.uid,
         tank: myTank,
-        bullets: mergedBullets,
-        boardPatch: {
-          bricksBroken: brokenBricksRef.current,
-          powerUps: powerUpsRef.current,
-        },
+        bullets: myBullets.filter((b) => b.ownerUid === actor.uid || (isHost && b.ownerUid.startsWith('eb_'))),
+        ...(isHost
+          ? {
+              boardPatch: {
+                bricksBroken: brokenBricksRef.current,
+                powerUps: powerUpsRef.current,
+              },
+            }
+          : {}),
         scoresPatch: { [actor.uid]: myTank.score },
         winnerUid,
       });
@@ -292,6 +452,7 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
           roomCode: liveRoom.roomCode,
           uid: BOT_UID,
           tank: botTankRef.current,
+          bullets: myBullets.filter((b) => b.ownerUid === BOT_UID),
           scoresPatch: { [BOT_UID]: botTankRef.current.score },
           winnerUid,
         });
@@ -301,7 +462,7 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
     return () => window.clearInterval(interval);
   }, [room.roomCode, room.status, actor.uid, isHost]);
 
-  // 60FPS Animation + Physics Loop
+  // 60FPS Physics, Interpolation & Renderer Loop
   useEffect(() => {
     let rafId = 0;
     let lastTime = performance.now();
@@ -332,12 +493,16 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
     };
 
     const step = (nowPerf: number) => {
-      const dt = Math.min(0.05, (nowPerf - lastTime) / 1000);
+      const dt = Math.min(0.05, Math.max(0.001, (nowPerf - lastTime) / 1000));
       lastTime = nowPerf;
       const nowMs = Date.now();
       const liveRoom = roomRef.current;
+      if (!liveRoom) {
+        rafId = window.requestAnimationFrame(step);
+        return;
+      }
 
-      // 1. Update local player tank
+      // 1. Update local player tank immediately at 60 FPS
       const me = localTankRef.current;
       if (liveRoom.status !== 'finished') {
         if (!me.isAlive && me.respawnAt > 0 && nowMs >= me.respawnAt) {
@@ -358,7 +523,7 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
           if (k['s'] || k['arrowdown']) my += 1;
           if (k['a'] || k['arrowleft']) mx -= 1;
           if (k['d'] || k['arrowright']) mx += 1;
-          const speed = me.speedUntil > nowMs ? 320 : 225;
+          const speed = me.speedUntil > nowMs ? 320 : 230;
           moveTankWithSlide(me, mx, my, speed, dt);
 
           // Power-up pickups
@@ -379,11 +544,37 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
         }
       }
 
-      // 2. Host simulates AI Opponent (when isBotMatch) + 4 Enemy Patrol Bots targeting P1 & P2 equally
+      // 2. Smoothly interpolate opponent tanks toward latest Firestore snapshot
       const combinedTanksMap: Record<string, TankLiveState> = {
-        ...remoteTanksRef.current,
         [actor.uid]: me,
       };
+      const lerpFactor = Math.min(1, dt * 16);
+      Object.entries(remoteTanksTargetRef.current).forEach(([uid, target]) => {
+        if (!target || uid === actor.uid) return;
+        if (isHost && liveRoom.isBotMatch && uid === BOT_UID) return;
+        const prev = smoothedRemoteTanksRef.current[uid];
+        if (!prev || Math.hypot(target.x - prev.x, target.y - prev.y) > 220) {
+          smoothedRemoteTanksRef.current[uid] = { ...target };
+        } else {
+          prev.x += (target.x - prev.x) * lerpFactor;
+          prev.y += (target.y - prev.y) * lerpFactor;
+          prev.angle = lerpAngle(prev.angle, target.angle, lerpFactor);
+          prev.hp = target.hp;
+          prev.maxHp = target.maxHp;
+          prev.score = target.score;
+          prev.kills = target.kills;
+          prev.isAlive = target.isAlive;
+          prev.shieldUntil = target.shieldUntil;
+          prev.rapidUntil = target.rapidUntil;
+          prev.speedUntil = target.speedUntil;
+          prev.name = target.name;
+          prev.role = target.role;
+          prev.color = target.color;
+        }
+        combinedTanksMap[uid] = smoothedRemoteTanksRef.current[uid];
+      });
+
+      // Host AI opponent tank when in AI Bot match
       if (isHost && liveRoom.isBotMatch) {
         const botTank = botTankRef.current;
         if (!botTank.isAlive && botTank.respawnAt > 0 && nowMs >= botTank.respawnAt) {
@@ -411,38 +602,36 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
         combinedTanksMap[BOT_UID] = botTank;
       }
 
-      const allTanks = Object.values(combinedTanksMap);
+      const allTanks = Object.values(combinedTanksMap).filter(Boolean);
+
+      // 3. Balanced Enemy Patrol Bots (max 2 total, split 1->P1 and 1->P2 evenly)
       if (isHost && liveRoom.status !== 'finished') {
+        const p1Tank = allTanks.find((t) => t.role === 'P1' && t.isAlive);
+        const p2Tank = allTanks.find((t) => t.role === 'P2' && t.isAlive);
+
         enemyBotsRef.current.forEach((eb) => {
           if (!eb.alive && eb.respawnAt > 0 && nowMs >= eb.respawnAt) {
             eb.alive = true;
             eb.hp = 60;
-            eb.x = eb.id.endsWith('1') || eb.id.endsWith('3') ? 240 : 1360;
-            eb.y = eb.id.endsWith('1') || eb.id.endsWith('2') ? 240 : 960;
+            eb.x = eb.homeX;
+            eb.y = eb.homeY;
           }
           if (!eb.alive) return;
-          // Target P1 and P2 equally by nearest Euclidean distance!
-          const livingHumans = allTanks.filter((t) => t.isAlive);
-          if (livingHumans.length > 0) {
-            let nearest = livingHumans[0];
-            let bestDist = Math.hypot(nearest.x - eb.x, nearest.y - eb.y);
-            for (let i = 1; i < livingHumans.length; i++) {
-              const d = Math.hypot(livingHumans[i].x - eb.x, livingHumans[i].y - eb.y);
-              if (d < bestDist) {
-                bestDist = d;
-                nearest = livingHumans[i];
-              }
-            }
-            const dx = nearest.x - eb.x;
-            const dy = nearest.y - eb.y;
+
+          // Strict 1-bot-per-player split: ebot_1 targets P1 only, ebot_2 targets P2 only
+          const assignedTarget = eb.targetRole === 'P1' ? p1Tank : p2Tank;
+          if (assignedTarget) {
+            const dx = assignedTarget.x - eb.x;
+            const dy = assignedTarget.y - eb.y;
+            const dist = Math.hypot(dx, dy);
             eb.angle = Math.atan2(dy, dx);
-            if (bestDist > 210) {
-              const stepX = (dx / Math.max(1, bestDist)) * 125 * dt;
-              const stepY = (dy / Math.max(1, bestDist)) * 125 * dt;
+            if (dist > 220) {
+              const stepX = (dx / Math.max(1, dist)) * 120 * dt;
+              const stepY = (dy / Math.max(1, dist)) * 120 * dt;
               if (!isBlockedAt(eb.x + stepX, eb.y, 20)) eb.x += stepX;
               if (!isBlockedAt(eb.x, eb.y + stepY, 20)) eb.y += stepY;
             }
-            if (bestDist < 480 && nowMs - eb.lastShotAt > 1450) {
+            if (dist < 470 && nowMs - eb.lastShotAt > 1550) {
               eb.lastShotAt = nowMs;
               localBulletsRef.current = [
                 ...localBulletsRef.current.slice(-18),
@@ -452,17 +641,29 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
                   color: '#EF4444',
                   x: eb.x + Math.cos(eb.angle) * 26,
                   y: eb.y + Math.sin(eb.angle) * 26,
-                  vx: Math.cos(eb.angle) * 430,
-                  vy: Math.sin(eb.angle) * 430,
+                  vx: Math.cos(eb.angle) * 420,
+                  vy: Math.sin(eb.angle) * 420,
                   createdAt: nowMs,
                 },
               ];
+            }
+          } else {
+            // If assigned player is respawning or absent, gently hold/return toward home flank (never gang up)
+            const dxHome = eb.homeX - eb.x;
+            const dyHome = eb.homeY - eb.y;
+            const homeDist = Math.hypot(dxHome, dyHome);
+            if (homeDist > 12) {
+              eb.angle = Math.atan2(dyHome, dxHome);
+              const stepX = (dxHome / homeDist) * 90 * dt;
+              const stepY = (dyHome / homeDist) * 90 * dt;
+              if (!isBlockedAt(eb.x + stepX, eb.y, 20)) eb.x += stepX;
+              if (!isBlockedAt(eb.x, eb.y + stepY, 20)) eb.y += stepY;
             }
           }
         });
       }
 
-      // 3. Advance local bullets & check collisions against walls, enemy bots & local tank
+      // 4. Advance local bullets & check collisions
       const nextLocalBullets: TankLiveBullet[] = [];
       for (const b of localBulletsRef.current) {
         if (nowMs - b.createdAt > 2000) continue;
@@ -482,7 +683,6 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
         if (hitWall) continue;
 
         let consumed = false;
-        // Hit patrol enemy bots
         for (const eb of enemyBotsRef.current) {
           if (!eb.alive || b.ownerUid === eb.id) continue;
           if (Math.hypot(b.x - eb.x, b.y - eb.y) < 22) {
@@ -501,7 +701,6 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
         }
         if (consumed) continue;
 
-        // Hit rival player / AI rival tank
         for (const t of allTanks) {
           if (!t.isAlive || b.ownerUid === t.uid || t.shieldUntil > nowMs) continue;
           if (Math.hypot(b.x - t.x, b.y - t.y) < TANK_RADIUS + 4) {
@@ -518,7 +717,6 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
                 }
               }
             } else if (b.ownerUid === actor.uid && t.uid !== actor.uid) {
-              // Optimistic local kill/hit feedback for human opponent hits
               me.score += 20;
               if (t.hp <= 25) {
                 me.kills += 1;
@@ -533,31 +731,50 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
       }
       localBulletsRef.current = nextLocalBullets;
 
-      // Incoming remote bullets damaging local player tank
-      if (me.isAlive && me.shieldUntil <= nowMs) {
-        for (const rb of remoteBulletsRef.current) {
-          if (rb.ownerUid === actor.uid || nowMs - rb.createdAt > 1800) continue;
-          const ageSec = Math.max(0, (nowMs - rb.createdAt) / 1000);
-          const rx = rb.x + rb.vx * Math.min(0.15, dt);
-          const ry = rb.y + rb.vy * Math.min(0.15, dt);
-          if (ageSec < 1.8 && Math.hypot(rx - me.x, ry - me.y) < TANK_RADIUS + 5) {
-            me.hp = Math.max(0, me.hp - 25);
-            soundFx.playError();
-            if (me.hp === 0) {
-              me.isAlive = false;
-              me.respawnAt = nowMs + 2500;
-            }
-            break;
+      // 5. Advance simulated remote bullets at 60 FPS & apply damage to local tank
+      remoteBulletsSimRef.current.forEach((rb, id) => {
+        if (nowMs - rb.createdAt > 2000) {
+          remoteBulletsSimRef.current.delete(id);
+          return;
+        }
+        rb.x += rb.vx * dt;
+        rb.y += rb.vy * dt;
+        if (rb.x < 10 || rb.x > ARENA_W - 10 || rb.y < 10 || rb.y > ARENA_H - 10) {
+          seenRemoteHitsRef.current.add(id);
+          remoteBulletsSimRef.current.delete(id);
+          return;
+        }
+        for (const w of STATIC_WALLS) {
+          if (w.destructible && brokenBricksRef.current[w.id]) continue;
+          if (circleIntersectsRect(rb.x, rb.y, 5, w.x, w.y, w.w, w.h)) {
+            if (w.destructible) brokenBricksRef.current[w.id] = true;
+            seenRemoteHitsRef.current.add(id);
+            remoteBulletsSimRef.current.delete(id);
+            return;
           }
         }
-      }
+        if (
+          me.isAlive &&
+          me.shieldUntil <= nowMs &&
+          rb.ownerUid !== actor.uid &&
+          Math.hypot(rb.x - me.x, rb.y - me.y) < TANK_RADIUS + 5
+        ) {
+          seenRemoteHitsRef.current.add(id);
+          remoteBulletsSimRef.current.delete(id);
+          me.hp = Math.max(0, me.hp - 25);
+          soundFx.playError();
+          if (me.hp === 0) {
+            me.isAlive = false;
+            me.respawnAt = nowMs + 2500;
+          }
+        }
+      });
 
-      // 4. Render Arena Canvas + Top-Right Minimap
+      // 6. Render Arena Canvas + Top-Right Minimap
       const canvas = canvasRef.current;
       if (canvas) {
         const ctx = canvas.getContext('2d');
         if (ctx) {
-          // Ground grid
           ctx.fillStyle = '#0B1324';
           ctx.fillRect(0, 0, ARENA_W, ARENA_H);
           ctx.strokeStyle = 'rgba(148, 163, 184, 0.08)';
@@ -598,7 +815,6 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
           for (const r of RIVER_SEGMENTS) {
             ctx.fillRect(r.x, r.y, r.w, r.h);
           }
-          // Bridges
           [200, 700, 1240].forEach((bx, idx) => {
             const bw = idx === 1 ? 200 : 160;
             ctx.fillStyle = '#475569';
@@ -632,7 +848,7 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
             ctx.fillText(pu.type === 'shield' ? 'S' : pu.type === 'rapid' ? 'R' : '⚡', pu.x, pu.y + 5);
           }
 
-          // Enemy Patrol Bots
+          // 2 Balanced Enemy Patrol Bots
           for (const eb of enemyBotsRef.current) {
             if (!eb.alive) continue;
             ctx.save();
@@ -645,21 +861,23 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
             ctx.restore();
           }
 
-          // Bullets (local + remote)
-          const drawBullets = new Map<string, TankLiveBullet>();
-          [...remoteBulletsRef.current, ...localBulletsRef.current].forEach((b) =>
-            drawBullets.set(b.id, b)
-          );
-          drawBullets.forEach((b) => {
+          // Bullets (smooth local + smooth extrapolated remote)
+          remoteBulletsSimRef.current.forEach((b) => {
+            ctx.beginPath();
+            ctx.arc(b.x, b.y, 6, 0, Math.PI * 2);
+            ctx.fillStyle = b.color || '#F59E0B';
+            ctx.fill();
+          });
+          localBulletsRef.current.forEach((b) => {
             ctx.beginPath();
             ctx.arc(b.x, b.y, 6, 0, Math.PI * 2);
             ctx.fillStyle = b.color || '#FDE047';
             ctx.fill();
           });
 
-          // ALL liveTanks rendered simultaneously on both screens!
+          // ALL liveTanks rendered simultaneously on both screens
           allTanks.forEach((tank) => {
-            if (!tank.isAlive) return;
+            if (!tank || !tank.isAlive) return;
             ctx.save();
             ctx.translate(tank.x, tank.y);
 
@@ -681,7 +899,6 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
             ctx.strokeStyle = '#FFFFFF';
             ctx.lineWidth = 2;
             ctx.strokeRect(-20, -16, 40, 32);
-            // Cannon barrel
             ctx.fillStyle = '#E2E8F0';
             ctx.fillRect(6, -5, 28, 10);
             ctx.beginPath();
@@ -690,7 +907,6 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
             ctx.fill();
             ctx.restore();
 
-            // Name & HP bar above tank
             ctx.fillStyle = '#0F172A';
             ctx.fillRect(-32, -44, 64, 8);
             ctx.fillStyle = tank.hp > 40 ? '#10B981' : '#EF4444';
@@ -713,11 +929,9 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
           ctx.lineWidth = 2;
           ctx.strokeRect(mmX, mmY, mmW, mmH);
 
-          // Minimap river
           ctx.fillStyle = 'rgba(14, 165, 233, 0.45)';
           ctx.fillRect(mmX, mmY + (572 / ARENA_H) * mmH, mmW, 7);
 
-          // Minimap enemy dots
           enemyBotsRef.current.forEach((eb) => {
             if (!eb.alive) return;
             ctx.beginPath();
@@ -726,9 +940,8 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
             ctx.fill();
           });
 
-          // Minimap ALL liveTanks dots
           allTanks.forEach((tank) => {
-            if (!tank.isAlive) return;
+            if (!tank || !tank.isAlive) return;
             ctx.beginPath();
             ctx.arc(mmX + (tank.x / ARENA_W) * mmW, mmY + (tank.y / ARENA_H) * mmH, 6, 0, Math.PI * 2);
             ctx.fillStyle = tank.color || '#06B6D4';
@@ -760,7 +973,7 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
   }, [actor.name, actor.uid, isHost, myRole]);
 
   const activeTanksCount = Math.max(1, hudState.tanksList.length);
-  const expectedTanksCount = Math.max(2, room.seats.length);
+  const expectedTanksCount = Math.max(2, safeSeats.length);
 
   const handleJoystickMove = (clientX: number, clientY: number, rect: DOMRect) => {
     const cx = rect.left + rect.width / 2;
@@ -784,58 +997,73 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
   };
 
   return (
-    <div className="space-y-3">
-      {/* Live Sync & Combat Telemetry Header */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 rounded-2xl bg-slate-900 text-white border border-slate-800">
-        <div className="flex items-center gap-3 text-xs font-bold">
+    <div
+      ref={arenaRootRef}
+      tabIndex={0}
+      className="h-[calc(100dvh-130px)] min-h-[420px] flex flex-col gap-1.5 overflow-hidden outline-none select-none"
+    >
+      {/* Compact Top Telemetry + P1/P2 Score Strip */}
+      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-2xl bg-slate-900 text-white border border-slate-800 text-[11px] font-bold">
+        <div className="flex items-center gap-2.5 flex-wrap">
           <span className="inline-flex items-center gap-1.5 text-emerald-400">
             <span className="w-2 h-2 rounded-full bg-emerald-400" />
-            Live Sync: {activeTanksCount}/{expectedTanksCount} Tanks Active
+            Live Sync: {activeTanksCount}/{expectedTanksCount}
           </span>
-          <span className="text-slate-500">·</span>
-          <span className="font-mono tabular-nums text-cyan-300">
-            HP: {hudState.myHp}/100
-          </span>
-          <span className="text-slate-500">·</span>
+          <span className="text-slate-600">·</span>
+          <span className="font-mono tabular-nums text-cyan-300">HP {hudState.myHp}</span>
+          <span className="text-slate-600">·</span>
           <span className="font-mono tabular-nums text-amber-300">
-            KOs: {hudState.myKills}/{KILL_TARGET}
+            KOs {hudState.myKills}/{KILL_TARGET}
           </span>
-        </div>
-
-        <div className="flex items-center gap-3 text-[11px] font-semibold text-slate-300">
           {hudState.shieldLeftSec > 0 && (
-            <span className="inline-flex items-center gap-1 text-sky-300">
-              <Shield className="w-3.5 h-3.5" /> Shield {hudState.shieldLeftSec}s
+            <span className="inline-flex items-center gap-0.5 text-sky-300">
+              <Shield className="w-3 h-3" /> {hudState.shieldLeftSec}s
             </span>
           )}
           {hudState.rapidLeftSec > 0 && (
-            <span className="inline-flex items-center gap-1 text-rose-300">
-              <Flame className="w-3.5 h-3.5" /> Rapid {hudState.rapidLeftSec}s
+            <span className="inline-flex items-center gap-0.5 text-rose-300">
+              <Flame className="w-3 h-3" /> {hudState.rapidLeftSec}s
             </span>
           )}
           {hudState.speedLeftSec > 0 && (
-            <span className="inline-flex items-center gap-1 text-emerald-300">
-              <Gauge className="w-3.5 h-3.5" /> Speed {hudState.speedLeftSec}s
+            <span className="inline-flex items-center gap-0.5 text-emerald-300">
+              <Gauge className="w-3 h-3" /> {hudState.speedLeftSec}s
             </span>
           )}
-          <span className="hidden sm:inline text-slate-400">WASD / Arrows + Space</span>
+        </div>
+
+        <div className="flex items-center gap-3 text-[11px]">
+          {safeSeats.slice(0, 2).map((seat, idx) => {
+            const t =
+              hudState.tanksList.find((item) => item.uid === seat.uid) || room.liveTanks?.[seat.uid];
+            return (
+              <span
+                key={seat.uid}
+                className={`font-mono tabular-nums ${
+                  idx === 0 ? 'text-cyan-300' : 'text-amber-300'
+                }`}
+              >
+                {idx === 0 ? 'P1' : 'P2'} {seat.name.split(' ')[0]}: {t?.hp ?? 100}HP ({t?.kills ?? 0}KO)
+              </span>
+            );
+          })}
         </div>
       </div>
 
-      {/* Main Arena Viewport */}
-      <div className="relative rounded-3xl overflow-hidden border border-slate-800 bg-slate-950 shadow-xl">
+      {/* Responsive Aspect-Contained Arena Canvas (100% of North & South Base Visible) */}
+      <div className="relative flex-1 min-h-0 flex items-center justify-center rounded-2xl overflow-hidden border border-slate-800 bg-slate-950 shadow-inner">
         <canvas
           ref={canvasRef}
           width={ARENA_W}
           height={ARENA_H}
-          className="w-full h-auto block select-none touch-none"
+          className="max-w-full max-h-full w-auto h-auto aspect-[4/3] object-contain block select-none touch-none"
         />
 
         {room.status === 'finished' && (
           <div className="absolute inset-0 bg-slate-950/75 flex items-center justify-center p-4">
-            <div className="bg-slate-900 border border-slate-700 rounded-3xl p-6 text-center max-w-sm space-y-2 shadow-2xl">
-              <Trophy className="w-10 h-10 text-amber-400 mx-auto" />
-              <h4 className="text-lg font-black text-white">
+            <div className="bg-slate-900 border border-slate-700 rounded-3xl p-5 text-center max-w-sm space-y-2 shadow-2xl">
+              <Trophy className="w-9 h-9 text-amber-400 mx-auto" />
+              <h4 className="text-base font-black text-white">
                 {room.winnerUid === actor.uid ? 'Victory! Tank Champion!' : 'Match Complete'}
               </h4>
               <p className="text-xs text-slate-300">{room.lastActionText}</p>
@@ -844,40 +1072,10 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
         )}
       </div>
 
-      {/* Scoreboard Row */}
-      <div className="grid grid-cols-2 gap-2.5">
-        {room.seats.slice(0, 2).map((seat, idx) => {
-          const t = hudState.tanksList.find((item) => item.uid === seat.uid) || room.liveTanks?.[seat.uid];
-          const isMe = seat.uid === actor.uid;
-          return (
-            <div
-              key={seat.uid}
-              className={`px-3.5 py-2.5 rounded-2xl border flex items-center justify-between gap-2 ${
-                isMe
-                  ? 'bg-cyan-950/20 border-cyan-500/40 dark:bg-cyan-950/40'
-                  : 'bg-amber-950/15 border-amber-500/30 dark:bg-amber-950/30'
-              }`}
-            >
-              <div className="min-w-0">
-                <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
-                  {idx === 0 ? 'P1 South (Cyan)' : 'P2 North (Gold)'} · {seat.name}
-                </p>
-                <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-                  HP {t?.hp ?? 100}/100 · {t?.kills ?? 0} KOs
-                </p>
-              </div>
-              <span className="text-sm font-black font-mono tabular-nums text-slate-900 dark:text-white">
-                {t?.score ?? room.scores?.[seat.uid] ?? 0}
-              </span>
-            </div>
-          );
-        })}
-      </div>
-
-      {/* Responsive Touch Controls (Joystick + Fire Button) */}
-      <div className="flex items-center justify-between gap-4 px-2 py-1 select-none">
+      {/* Compact Touch Joystick + Fire Button Bar (Always Visible Above Fold) */}
+      <div className="shrink-0 flex items-center justify-between gap-3 px-2 py-0.5 select-none">
         <div
-          className="relative w-28 h-28 rounded-full bg-slate-900/90 border border-slate-700 flex items-center justify-center touch-none"
+          className="relative w-20 h-20 sm:w-22 sm:h-22 rounded-full bg-slate-900/95 border border-slate-700 flex items-center justify-center touch-none"
           onPointerDown={(e) => {
             e.currentTarget.setPointerCapture(e.pointerId);
             handleJoystickMove(e.clientX, e.clientY, e.currentTarget.getBoundingClientRect());
@@ -896,21 +1094,22 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
           }}
         >
           <div
-            className="w-11 h-11 rounded-full bg-cyan-500 shadow-lg border-2 border-white pointer-events-none"
+            className="w-9 h-9 rounded-full bg-cyan-500 shadow-lg border-2 border-white pointer-events-none"
             style={{ transform: `translate(${joyKnob.x}px, ${joyKnob.y}px)` }}
           />
         </div>
 
-        <div className="text-center text-[11px] text-slate-500 dark:text-slate-400 max-w-[160px]">
-          Drag joystick or press <strong className="text-slate-800 dark:text-slate-200">WASD</strong> to drive. First to {KILL_TARGET} KOs wins!
+        <div className="text-center text-[11px] text-slate-500 dark:text-slate-400 leading-tight max-w-[190px]">
+          <strong className="text-slate-800 dark:text-slate-200">WASD / Arrows</strong> or drag stick ·{' '}
+          <strong className="text-slate-800 dark:text-slate-200">Space</strong> to fire · 2 balanced bots
         </div>
 
         <button
           type="button"
           onPointerDown={() => fireWeapon(localTankRef.current, Date.now())}
-          className="w-24 h-24 rounded-full bg-rose-600 hover:bg-rose-700 active:scale-95 text-white font-black text-xs shadow-xl border-4 border-rose-400/50 flex flex-col items-center justify-center gap-1 touch-none"
+          className="w-20 h-20 sm:w-22 sm:h-22 rounded-full bg-rose-600 hover:bg-rose-700 active:scale-95 text-white font-black text-[11px] shadow-lg border-2 border-rose-400/60 flex flex-col items-center justify-center gap-0.5 touch-none"
         >
-          <Crosshair className="w-6 h-6" />
+          <Crosshair className="w-5 h-5" />
           <span>FIRE</span>
           <Zap className="w-3 h-3 opacity-75" />
         </button>

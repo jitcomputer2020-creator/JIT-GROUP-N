@@ -269,6 +269,10 @@ export const RacingArena: React.FC<RacingArenaProps> = ({
       lastPerf = nowPerf;
       const nowMs = Date.now();
       const liveRoom = roomRef.current;
+      if (!liveRoom) {
+        rafId = window.requestAnimationFrame(frame);
+        return;
+      }
 
       const me = localRacerRef.current;
       if (liveRoom.status !== 'finished') {
@@ -302,7 +306,7 @@ export const RacingArena: React.FC<RacingArenaProps> = ({
       if (isHost && liveRoom.isBotMatch) {
         racersMap[BOT_UID] = botRacerRef.current;
       }
-      const racersList = Object.values(racersMap);
+      const racersList = Object.values(racersMap).filter(Boolean);
 
       const canvas = canvasRef.current;
       if (canvas) {
