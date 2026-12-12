@@ -102,7 +102,7 @@ export const GAMING_CATALOG: GamingGameMeta[] = [
     instructions: [
       'Steer left/right with A/D or Arrow Keys (or touch buttons) to dodge road barriers.',
       'Hit glowing Nitro pads or tap Boost to surge ahead and gain extra speed.',
-      'Both racers sync live on the same track — first car to finish 3,000m wins!',
+      'Both racers sync live on the same track — first car to finish 7,500m wins!',
     ],
   },
   {
@@ -192,7 +192,7 @@ export interface RacingRacerState {
   name: string;
   role: 'P1' | 'P2';
   color: string;
-  distance: number; // 0..3000
+  distance: number; // 0..7500
   laneX: number; // -1..1
   x?: number; // 0..800 horizontal canvas coordinate
   lane?: number; // 0..2 track lane index

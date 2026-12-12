@@ -352,9 +352,9 @@ export function buildInitialBoardState(gameId: GamingGameId): any {
       };
     case 'racing':
       return {
-        lapGoal: 3000,
+        lapGoal: 7500,
         startedAtMs: nowMs,
-        log: ['Lights out! Steer around barriers & collect Nitro!'],
+        log: ['Lights out! Dodge traffic & barriers across the 7,500m sprint!'],
       };
     case 'quiz': {
       const seed = Math.floor(100000 + Math.random() * 899999);
@@ -1036,7 +1036,7 @@ export function runSelfDiagnosticCheck(): DiagnosticReport {
     ludo: Boolean(GAMING_CATALOG.find((g) => g.id === 'ludo') && ludoState.tokens?.p0?.length === 4 && !hasNestedArrays(ludoState)),
     carrom: Boolean(GAMING_CATALOG.find((g) => g.id === 'carrom') && carromState.coins?.length === 13 && !hasNestedArrays(carromState)),
     chess: Boolean(GAMING_CATALOG.find((g) => g.id === 'chess') && chessState.cells?.length === 64 && !hasNestedArrays(chessState)),
-    racing: Boolean(GAMING_CATALOG.find((g) => g.id === 'racing') && racingState.lapGoal === 3000 && !hasNestedArrays(racingState)),
+    racing: Boolean(GAMING_CATALOG.find((g) => g.id === 'racing') && racingState.lapGoal === 7500 && !hasNestedArrays(racingState)),
     quiz: Boolean(GAMING_CATALOG.find((g) => g.id === 'quiz') && quizState.questions?.length === 10 && !hasNestedArrays(quizState)),
   };
   const verifiedCount = CORE_GAMING_IDS.filter((id) => details[id]).length;

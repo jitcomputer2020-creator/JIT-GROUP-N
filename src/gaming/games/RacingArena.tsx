@@ -4,8 +4,9 @@
  *
  * Turbo Racing — Live 2-Player & AI Circuit Sprint
  * - Syncs `liveRacers.{uid}` in `game_rooms/{roomCode}` every 80ms
- * - P1 (Host, Cyan) & P2 (Opponent/Bot, Gold) race side-by-side on a 3,000m track
- * - Features Nitro Boosts, road hazards, touch steering buttons, and keyboard A/D + Space/W
+ * - P1 (Host, Cyan) & P2 (Opponent/Bot, Gold) race side-by-side on a 7,500m track
+ * - Features progressive 1,500m checkpoints, moving AI traffic vehicles, Nitro Boosts,
+ *   collision slowdown with 1s post-hit invulnerability blink, touch buttons, and keyboard A/D + Space/W
  */
 
 import React, { useEffect, useRef, useState } from 'react';
@@ -14,10 +15,12 @@ import { soundFx } from '../../utils/soundFx';
 import { BOT_UID, GameRoomDoc, GamingActor, RacingRacerState } from '../types';
 import { createRacerSpawn, syncRacingLiveFrame } from '../roomService';
 
-const TRACK_GOAL = 3000;
+const TRACK_GOAL = 7500;
+const CHECKPOINT_INTERVAL = 1500;
 const ROAD_W = 800;
 const ROAD_H = 480;
 const SYNC_INTERVAL_MS = 80;
+const LANE_CENTERS = [-0.68, 0, 0.68] as const;
 
 interface TrackFeature {
   id: string;
@@ -26,15 +29,78 @@ interface TrackFeature {
   kind: 'barrier' | 'nitro';
 }
 
-function buildDeterministicTrack(seed: number): TrackFeature[] {
-  const features: TrackFeature[] = [];
+type TrafficKind = 'sedan' | 'suv' | 'truck';
+
+interface TrafficVehicle {
+  id: string;
+  kind: TrafficKind;
+  distance: number;
+  laneX: number;
+  laneIndex: 0 | 1 | 2;
+  speed: number;
+  baseSpeed: number;
+  color: string;
+}
+
+interface SparkParticle {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  life: number;
+  maxLife: number;
+  color: string;
+}
+
+interface RacerEffectState {
+  slowUntil: number;
+  invulnUntil: number;
+}
+
+const TRAFFIC_PALETTES: Record<TrafficKind, { colors: string[]; minSpeed: number; maxSpeed: number }> = {
+  sedan: {
+    colors: ['#10B981', '#8B5CF6', '#EC4899', '#94A3B8', '#3B82F6'],
+    minSpeed: 112,
+    maxSpeed: 134,
+  },
+  suv: {
+    colors: ['#14B8A6', '#F97316', '#6366F1', '#64748B'],
+    minSpeed: 94,
+    maxSpeed: 114,
+  },
+  truck: {
+    colors: ['#EAB308', '#EF4444', '#0EA5E9', '#CBD5E1'],
+    minSpeed: 74,
+    maxSpeed: 90,
+  },
+};
+
+function laneIndexFromX(laneX: number): 0 | 1 | 2 {
+  if (laneX < -0.25) return 0;
+  if (laneX > 0.25) return 2;
+  return 1;
+}
+
+function createRng(seed: number): () => number {
   let s = seed || 48291;
-  const nextRand = () => {
+  return () => {
     s = (s * 1664525 + 1013904223) % 4294967296;
     return s / 4294967296;
   };
-  for (let d = 220; d < TRACK_GOAL - 120; d += 145) {
-    const laneX = Number(((nextRand() - 0.5) * 1.4).toFixed(2));
+}
+
+function buildDeterministicTrack(seed: number): TrackFeature[] {
+  const features: TrackFeature[] = [];
+  const nextRand = createRng(seed);
+  for (let d = 220; d < TRACK_GOAL - 140; d += 155) {
+    // Leave clean air around 1,500m checkpoint arches
+    const modCheckpoint = d % CHECKPOINT_INTERVAL;
+    if (modCheckpoint < 60 || modCheckpoint > CHECKPOINT_INTERVAL - 60) {
+      continue;
+    }
+    const laneIdx = Math.floor(nextRand() * 3) as 0 | 1 | 2;
+    const jitter = (nextRand() - 0.5) * 0.08;
+    const laneX = Number((LANE_CENTERS[laneIdx] + jitter).toFixed(2));
     features.push({
       id: `tf_${d}`,
       distance: d,
@@ -43,6 +109,104 @@ function buildDeterministicTrack(seed: number): TrackFeature[] {
     });
   }
   return features;
+}
+
+function isLaneSafeForTraffic(
+  dist: number,
+  laneIdx: 0 | 1 | 2,
+  traffic: TrafficVehicle[],
+  features: TrackFeature[],
+  ignoreId?: string
+): boolean {
+  const occupied = new Set<number>();
+  for (const t of traffic) {
+    if (t.id === ignoreId) continue;
+    if (Math.abs(t.distance - dist) < 120) {
+      if (t.laneIndex === laneIdx) return false;
+      occupied.add(t.laneIndex);
+    }
+  }
+  for (const f of features) {
+    if (f.kind === 'barrier' && Math.abs(f.distance - dist) < 115) {
+      const fLane = laneIndexFromX(f.laneX);
+      if (fLane === laneIdx) return false;
+      occupied.add(fLane);
+    }
+  }
+  // Ensure at least 1 full overtaking lane stays open (max 2 occupied lanes incl. this one)
+  occupied.add(laneIdx);
+  return occupied.size <= 2;
+}
+
+function findSafeTrafficSlot(
+  startDist: number,
+  preferredLane: 0 | 1 | 2,
+  traffic: TrafficVehicle[],
+  features: TrackFeature[],
+  ignoreId?: string
+): { distance: number; laneIndex: 0 | 1 | 2 } | null {
+  for (let step = 0; step < 12; step++) {
+    const candidateDist = startDist + step * 115;
+    if (candidateDist >= TRACK_GOAL - 160) return null;
+    for (let offset = 0; offset < 3; offset++) {
+      const laneIdx = ((preferredLane + offset) % 3) as 0 | 1 | 2;
+      if (isLaneSafeForTraffic(candidateDist, laneIdx, traffic, features, ignoreId)) {
+        return { distance: candidateDist, laneIndex: laneIdx };
+      }
+    }
+  }
+  return null;
+}
+
+function buildInitialTraffic(seed: number, features: TrackFeature[]): TrafficVehicle[] {
+  const nextRand = createRng(seed + 9173);
+  const kinds: TrafficKind[] = ['sedan', 'suv', 'truck'];
+  const list: TrafficVehicle[] = [];
+
+  for (let i = 0; i < 14; i++) {
+    const kind = kinds[Math.floor(nextRand() * kinds.length)];
+    const spec = TRAFFIC_PALETTES[kind];
+    const baseSpeed = Math.round(
+      spec.minSpeed + nextRand() * (spec.maxSpeed - spec.minSpeed)
+    );
+    const color = spec.colors[Math.floor(nextRand() * spec.colors.length)];
+    const preferredLane = Math.floor(nextRand() * 3) as 0 | 1 | 2;
+    const rawDist = 290 + i * 115 + Math.round(nextRand() * 45);
+    const slot = findSafeTrafficSlot(rawDist, preferredLane, list, features);
+    if (!slot) continue;
+    list.push({
+      id: `tv_${i}`,
+      kind,
+      distance: slot.distance,
+      laneIndex: slot.laneIndex,
+      laneX: LANE_CENTERS[slot.laneIndex],
+      speed: baseSpeed,
+      baseSpeed,
+      color,
+    });
+  }
+  return list;
+}
+
+function getSectorTheme(distance: number): {
+  label: string;
+  shoulderBg: string;
+  treeColor: string;
+  postGlow: string;
+} {
+  const sector = Math.min(4, Math.floor(Math.max(0, distance) / CHECKPOINT_INTERVAL));
+  switch (sector) {
+    case 0:
+      return { label: 'SECTOR 1', shoulderBg: '#0F172A', treeColor: '#065F46', postGlow: '#38BDF8' };
+    case 1:
+      return { label: 'SECTOR 2', shoulderBg: '#131629', treeColor: '#0F766E', postGlow: '#F59E0B' };
+    case 2:
+      return { label: 'SECTOR 3', shoulderBg: '#14112B', treeColor: '#1D4ED8', postGlow: '#22D3EE' };
+    case 3:
+      return { label: 'SECTOR 4', shoulderBg: '#1B1028', treeColor: '#7E22CE', postGlow: '#F472B6' };
+    default:
+      return { label: 'FINAL LAP', shoulderBg: '#1E1118', treeColor: '#991B1B', postGlow: '#FACC15' };
+  }
 }
 
 interface RacingArenaProps {
@@ -65,6 +229,7 @@ export const RacingArena: React.FC<RacingArenaProps> = ({
   const myRole: 'P1' | 'P2' = room.seats[0]?.uid === actor.uid ? 'P1' : 'P2';
   const trackSeed = Number(room.boardState?.startedAtMs || 7731) % 99991;
   const trackRef = useRef<TrackFeature[]>(buildDeterministicTrack(trackSeed));
+  const trafficRef = useRef<TrafficVehicle[]>(buildInitialTraffic(trackSeed, trackRef.current));
 
   const localRacerRef = useRef<RacingRacerState>(
     room.liveRacers?.[actor.uid] || createRacerSpawn(actor.uid, actor.name, myRole)
@@ -80,6 +245,9 @@ export const RacingArena: React.FC<RacingArenaProps> = ({
     boost: false,
   });
   const hitCooldownRef = useRef<Record<string, number>>({});
+  const racerEffectsRef = useRef<Record<string, RacerEffectState>>({});
+  const shakeUntilRef = useRef<number>(0);
+  const sparksRef = useRef<SparkParticle[]>([]);
   const finishReportedRef = useRef<boolean>(false);
 
   const [hudRacers, setHudRacers] = useState<RacingRacerState[]>(
@@ -97,10 +265,15 @@ export const RacingArena: React.FC<RacingArenaProps> = ({
   // Reset on rematch
   useEffect(() => {
     finishReportedRef.current = false;
-    trackRef.current = buildDeterministicTrack(trackSeed);
+    const features = buildDeterministicTrack(trackSeed);
+    trackRef.current = features;
+    trafficRef.current = buildInitialTraffic(trackSeed, features);
     localRacerRef.current = createRacerSpawn(actor.uid, actor.name, myRole);
     botRacerRef.current = createRacerSpawn(BOT_UID, room.seats[1]?.name || 'JIT AI Rival', 'P2');
     hitCooldownRef.current = {};
+    racerEffectsRef.current = {};
+    shakeUntilRef.current = 0;
+    sparksRef.current = [];
   }, [trackSeed, actor.uid, actor.name, myRole]);
 
   useEffect(() => {
@@ -114,7 +287,7 @@ export const RacingArena: React.FC<RacingArenaProps> = ({
         'Winner';
       onMatchFinish(
         won ? 'win' : 'loss',
-        won ? '1st Place Finish (3,000m)' : `${winName} crossed Finish Line first`,
+        won ? '1st Place Finish (7,500m)' : `${winName} crossed Finish Line first`,
         won ? 55 : 15
       );
     }
@@ -186,6 +359,94 @@ export const RacingArena: React.FC<RacingArenaProps> = ({
     let lastPerf = performance.now();
     let lastHud = 0;
 
+    const getRacerEffect = (uid: string): RacerEffectState => {
+      if (!racerEffectsRef.current[uid]) {
+        racerEffectsRef.current[uid] = { slowUntil: 0, invulnUntil: 0 };
+      }
+      return racerEffectsRef.current[uid];
+    };
+
+    const spawnCollisionSparks = (laneX: number, relDist: number) => {
+      const roadLeft = 140;
+      const roadWidth = ROAD_W - 280;
+      const cx = roadLeft + roadWidth / 2 + laneX * (roadWidth * 0.44);
+      const cy = ROAD_H - 95 - relDist * 1.4;
+      const colors = ['#F59E0B', '#EF4444', '#FEF08A', '#FFFFFF'];
+      for (let i = 0; i < 14; i++) {
+        const angle = (Math.PI * 2 * i) / 14 + (Math.random() - 0.5) * 0.35;
+        const speed = 75 + Math.random() * 145;
+        sparksRef.current.push({
+          x: cx,
+          y: cy,
+          vx: Math.cos(angle) * speed,
+          vy: Math.sin(angle) * speed,
+          life: 0.42,
+          maxLife: 0.42,
+          color: colors[i % colors.length],
+        });
+      }
+    };
+
+    const applyCollisionSlowdown = (
+      r: RacingRacerState,
+      nowMs: number,
+      isSelf: boolean,
+      relDist: number
+    ) => {
+      const fx = getRacerEffect(r.uid);
+      if (nowMs < fx.invulnUntil) return;
+      fx.slowUntil = nowMs + 1200;
+      fx.invulnUntil = nowMs + 1000;
+      r.speed = Math.max(68, Math.min(82, r.speed * 0.45));
+      if (isSelf) {
+        shakeUntilRef.current = nowMs + 360;
+        spawnCollisionSparks(r.laneX, relDist);
+        soundFx.playError();
+      }
+    };
+
+    const updateTrafficSimulation = (dt: number, anchorDist: number, botDist: number) => {
+      const traffic = trafficRef.current;
+      const features = trackRef.current;
+      const roadLeft = anchorDist;
+      const minPackDist = Math.min(roadLeft, botDist);
+
+      for (const veh of traffic) {
+        // Keep safe spacing behind slower vehicles in same lane
+        let targetVehSpeed = veh.baseSpeed;
+        for (const other of traffic) {
+          if (other.id === veh.id || other.laneIndex !== veh.laneIndex) continue;
+          const gap = other.distance - veh.distance;
+          if (gap > 0 && gap < 86) {
+            targetVehSpeed = Math.min(targetVehSpeed, other.speed);
+            if (gap < 54) {
+              veh.distance = other.distance - 54;
+            }
+          }
+        }
+        veh.speed += (targetVehSpeed - veh.speed) * Math.min(1, dt * 4);
+        veh.distance += veh.speed * dt;
+      }
+
+      // Recycle vehicles that fall behind the pack ahead into guaranteed open overtaking slots
+      for (let i = 0; i < traffic.length; i++) {
+        const veh = traffic[i];
+        if (veh.distance < minPackDist - 220 && anchorDist < TRACK_GOAL - 260) {
+          const spawnBase = anchorDist + 780 + (i % 5) * 115;
+          const preferredLane = ((veh.laneIndex + i + 1) % 3) as 0 | 1 | 2;
+          const slot = findSafeTrafficSlot(spawnBase, preferredLane, traffic, features, veh.id);
+          if (slot) {
+            veh.distance = slot.distance;
+            veh.laneIndex = slot.laneIndex;
+            veh.laneX = LANE_CENTERS[slot.laneIndex];
+            veh.speed = veh.baseSpeed;
+          } else {
+            veh.distance = TRACK_GOAL + 500; // Park harmlessly past finish
+          }
+        }
+      }
+    };
+
     const updateRacerPhysics = (
       r: RacingRacerState,
       steer: number,
@@ -195,17 +456,21 @@ export const RacingArena: React.FC<RacingArenaProps> = ({
       isSelf: boolean
     ) => {
       if (r.finished) return;
+      const fx = getRacerEffect(r.uid);
       r.laneX = Math.max(-0.85, Math.min(0.85, r.laneX + steer * 1.65 * dt));
 
-      const usingBoost = boosting && r.nitro > 4;
+      const isSlowed = nowMs < fx.slowUntil;
+      const usingBoost = !isSlowed && boosting && r.nitro > 4;
       if (usingBoost) {
         r.nitro = Math.max(0, r.nitro - 32 * dt);
       } else {
         r.nitro = Math.min(100, r.nitro + 8 * dt);
       }
-      const targetSpeed = usingBoost ? 280 : 185;
-      r.speed += (targetSpeed - r.speed) * Math.min(1, dt * 4);
+      const targetSpeed = isSlowed ? 76 : usingBoost ? 280 : 185;
+      const accelRate = isSlowed ? 12 : 4;
+      r.speed += (targetSpeed - r.speed) * Math.min(1, dt * accelRate);
 
+      // Barriers & Nitro pickups
       for (const feat of trackRef.current) {
         if (Math.abs(feat.distance - r.distance) < 22 && Math.abs(feat.laneX - r.laneX) < 0.24) {
           const hitKey = `${r.uid}_${feat.id}`;
@@ -213,18 +478,32 @@ export const RacingArena: React.FC<RacingArenaProps> = ({
           hitCooldownRef.current[hitKey] = nowMs + 1500;
           if (feat.kind === 'nitro') {
             r.nitro = Math.min(100, r.nitro + 38);
-            r.speed = Math.min(310, r.speed + 65);
+            if (!isSlowed) {
+              r.speed = Math.min(310, r.speed + 65);
+            }
             if (isSelf) soundFx.playWin();
           } else {
-            r.speed = Math.max(70, r.speed * 0.48);
-            if (isSelf) soundFx.playError();
+            applyCollisionSlowdown(r, nowMs, isSelf, feat.distance - localRacerRef.current.distance);
           }
+        }
+      }
+
+      // AI Traffic collisions
+      for (const veh of trafficRef.current) {
+        const distWindow = veh.kind === 'truck' ? 34 : veh.kind === 'suv' ? 28 : 25;
+        const laneWindow = veh.kind === 'truck' ? 0.27 : 0.24;
+        if (
+          Math.abs(veh.distance - r.distance) < distWindow &&
+          Math.abs(veh.laneX - r.laneX) < laneWindow
+        ) {
+          applyCollisionSlowdown(r, nowMs, isSelf, 0);
+          break;
         }
       }
 
       r.distance += r.speed * dt;
       r.x = Math.round(ROAD_W / 2 + r.laneX * ((ROAD_W - 280) * 0.44));
-      r.lane = r.laneX < -0.25 ? 0 : r.laneX > 0.25 ? 2 : 1;
+      r.lane = laneIndexFromX(r.laneX);
       r.lap = 1;
       if (r.distance >= TRACK_GOAL) {
         r.distance = TRACK_GOAL;
@@ -233,17 +512,119 @@ export const RacingArena: React.FC<RacingArenaProps> = ({
       }
     };
 
+    const drawTrafficVehicle = (
+      ctx: CanvasRenderingContext2D,
+      vx: number,
+      vy: number,
+      veh: TrafficVehicle
+    ) => {
+      ctx.save();
+      ctx.translate(vx, vy);
+
+      const dims =
+        veh.kind === 'truck'
+          ? { w: 36, h: 66, r: 6 }
+          : veh.kind === 'suv'
+          ? { w: 32, h: 52, r: 7 }
+          : { w: 28, h: 44, r: 8 };
+      const hw = dims.w / 2;
+      const hh = dims.h / 2;
+
+      // Headlight beam cones ahead (upward)
+      const beamGrad = ctx.createLinearGradient(0, -hh, 0, -hh - 36);
+      beamGrad.addColorStop(0, 'rgba(254, 249, 195, 0.32)');
+      beamGrad.addColorStop(1, 'rgba(254, 249, 195, 0)');
+      ctx.fillStyle = beamGrad;
+      ctx.beginPath();
+      ctx.moveTo(-hw + 4, -hh);
+      ctx.lineTo(-hw - 7, -hh - 36);
+      ctx.lineTo(hw + 7, -hh - 36);
+      ctx.lineTo(hw - 4, -hh);
+      ctx.closePath();
+      ctx.fill();
+
+      // Tires
+      ctx.fillStyle = '#020617';
+      ctx.fillRect(-hw - 3, -hh + 6, 4, 10);
+      ctx.fillRect(hw - 1, -hh + 6, 4, 10);
+      ctx.fillRect(-hw - 3, hh - 16, 4, 10);
+      ctx.fillRect(hw - 1, hh - 16, 4, 10);
+
+      if (veh.kind === 'truck') {
+        // Cargo bed
+        ctx.fillStyle = '#E2E8F0';
+        ctx.beginPath();
+        ctx.roundRect(-hw, -hh + 18, dims.w, dims.h - 18, 4);
+        ctx.fill();
+        ctx.strokeStyle = '#64748B';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+
+        // Truck cab
+        ctx.fillStyle = veh.color;
+        ctx.beginPath();
+        ctx.roundRect(-hw + 2, -hh, dims.w - 4, 21, 5);
+        ctx.fill();
+        // Cab windshield
+        ctx.fillStyle = '#0F172A';
+        ctx.fillRect(-hw + 5, -hh + 4, dims.w - 10, 7);
+      } else {
+        // Sedan / SUV body
+        ctx.fillStyle = veh.color;
+        ctx.beginPath();
+        ctx.roundRect(-hw, -hh, dims.w, dims.h, dims.r);
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(255,255,255,0.65)';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+
+        // Windshield & rear glass
+        ctx.fillStyle = '#0F172A';
+        ctx.fillRect(-hw + 4, -hh + 9, dims.w - 8, 10);
+        ctx.fillRect(-hw + 5, hh - 14, dims.w - 10, 7);
+
+        if (veh.kind === 'suv') {
+          ctx.strokeStyle = 'rgba(15,23,42,0.55)';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(-hw + 6, -hh + 21);
+          ctx.lineTo(-hw + 6, hh - 16);
+          ctx.moveTo(hw - 6, -hh + 21);
+          ctx.lineTo(hw - 6, hh - 16);
+          ctx.stroke();
+        }
+      }
+
+      // Headlights
+      ctx.fillStyle = '#FEF08A';
+      ctx.fillRect(-hw + 3, -hh - 1, 6, 3);
+      ctx.fillRect(hw - 9, -hh - 1, 6, 3);
+
+      // Taillights
+      ctx.fillStyle = '#EF4444';
+      ctx.fillRect(-hw + 3, hh - 2, 7, 3);
+      ctx.fillRect(hw - 10, hh - 2, 7, 3);
+
+      ctx.restore();
+    };
+
     const drawCar = (
       ctx: CanvasRenderingContext2D,
       cx: number,
       cy: number,
       color: string,
       label: string,
-      isBoosting: boolean
+      isBoosting: boolean,
+      isSlowed: boolean,
+      isInvuln: boolean,
+      nowMs: number
     ) => {
       ctx.save();
       ctx.translate(cx, cy);
-      if (isBoosting) {
+      if (isInvuln && Math.floor(nowMs / 85) % 2 === 0) {
+        ctx.globalAlpha = 0.38;
+      }
+      if (isBoosting && !isSlowed) {
         ctx.fillStyle = '#F59E0B';
         ctx.beginPath();
         ctx.moveTo(-8, 22);
@@ -262,17 +643,28 @@ export const RacingArena: React.FC<RacingArenaProps> = ({
       ctx.beginPath();
       ctx.roundRect(-15, -24, 30, 48, 8);
       ctx.fill();
-      ctx.strokeStyle = '#FFFFFF';
-      ctx.lineWidth = 2;
+      ctx.strokeStyle = isSlowed ? '#EF4444' : '#FFFFFF';
+      ctx.lineWidth = isSlowed ? 3 : 2;
       ctx.stroke();
       // Windshield
       ctx.fillStyle = '#0F172A';
       ctx.fillRect(-10, -10, 20, 12);
       // Nameplate
+      ctx.globalAlpha = 1;
       ctx.fillStyle = '#FFFFFF';
       ctx.font = 'bold 12px sans-serif';
       ctx.textAlign = 'center';
       ctx.fillText(label, 0, -30);
+
+      if (isSlowed) {
+        ctx.fillStyle = '#DC2626';
+        ctx.beginPath();
+        ctx.roundRect(-34, -56, 68, 18, 6);
+        ctx.fill();
+        ctx.fillStyle = '#FFFFFF';
+        ctx.font = 'bold 10px sans-serif';
+        ctx.fillText('SLOWED!', 0, -44);
+      }
       ctx.restore();
     };
 
@@ -288,27 +680,64 @@ export const RacingArena: React.FC<RacingArenaProps> = ({
 
       const me = localRacerRef.current;
       if (liveRoom.status !== 'finished') {
+        const botDist =
+          isHost && liveRoom.isBotMatch ? botRacerRef.current.distance : me.distance;
+        updateTrafficSimulation(dt, me.distance, botDist);
+
         const steer = (controlsRef.current.right ? 1 : 0) - (controlsRef.current.left ? 1 : 0);
         updateRacerPhysics(me, steer, controlsRef.current.boost, dt, nowMs, true);
 
         if (isHost && liveRoom.isBotMatch) {
           const bot = botRacerRef.current;
-          // Smart AI steers toward Nitro pads and avoids nearby barriers
-          const upcoming = trackRef.current.find(
-            (f) => f.distance > bot.distance && f.distance - bot.distance < 150
-          );
-          let botSteer = 0;
-          if (upcoming) {
-            if (upcoming.kind === 'nitro') {
-              botSteer = Math.sign(upcoming.laneX - bot.laneX) * 0.85;
-            } else if (Math.abs(upcoming.laneX - bot.laneX) < 0.35) {
-              botSteer = bot.laneX > upcoming.laneX ? 0.9 : -0.9;
+          // Smart AI evaluates lane hazards (barriers + traffic cars) and clear Nitro pads
+          const laneRisk = [0, 0, 0];
+          const laneBonus = [0, 0, 0];
+          for (const f of trackRef.current) {
+            const ahead = f.distance - bot.distance;
+            if (ahead > -10 && ahead < 165) {
+              const li = laneIndexFromX(f.laneX);
+              if (f.kind === 'barrier') {
+                laneRisk[li] += 200 - ahead;
+              } else {
+                laneBonus[li] += 90;
+              }
             }
           }
+          for (const veh of trafficRef.current) {
+            const ahead = veh.distance - bot.distance;
+            if (ahead > -18 && ahead < 185) {
+              laneRisk[veh.laneIndex] += 240 - ahead;
+            }
+          }
+          const botLane = laneIndexFromX(bot.laneX);
+          let bestLane: 0 | 1 | 2 = botLane;
+          let bestScore = laneBonus[botLane] - laneRisk[botLane];
+          ([0, 1, 2] as const).forEach((li) => {
+            const score = laneBonus[li] - laneRisk[li] - (li === botLane ? 0 : 12);
+            if (score > bestScore) {
+              bestScore = score;
+              bestLane = li;
+            }
+          });
+          const targetLaneX = LANE_CENTERS[bestLane];
+          const diff = targetLaneX - bot.laneX;
+          const botSteer = Math.abs(diff) > 0.05 ? Math.sign(diff) * 0.92 : 0;
           const botMult =
             liveRoom.difficulty === 'hard' ? 1.04 : liveRoom.difficulty === 'easy' ? 0.86 : 0.95;
-          updateRacerPhysics(bot, botSteer, bot.nitro > 45, dt * botMult, nowMs, false);
+          updateRacerPhysics(bot, botSteer, bot.nitro > 45 && laneRisk[botLane] < 40, dt * botMult, nowMs, false);
         }
+      }
+
+      // Update spark particles
+      if (sparksRef.current.length > 0) {
+        sparksRef.current = sparksRef.current
+          .map((p) => ({
+            ...p,
+            x: p.x + p.vx * dt,
+            y: p.y + p.vy * dt,
+            life: p.life - dt,
+          }))
+          .filter((p) => p.life > 0);
       }
 
       const racersMap: Record<string, RacingRacerState> = {
@@ -324,17 +753,42 @@ export const RacingArena: React.FC<RacingArenaProps> = ({
       if (canvas) {
         const ctx = canvas.getContext('2d');
         if (ctx) {
-          ctx.fillStyle = '#0F172A';
+          const theme = getSectorTheme(me.distance);
+          ctx.save();
+
+          if (nowMs < shakeUntilRef.current) {
+            const mag = 5 * ((shakeUntilRef.current - nowMs) / 360);
+            ctx.translate((Math.random() - 0.5) * mag * 2, (Math.random() - 0.5) * mag * 2);
+          }
+
+          ctx.fillStyle = theme.shoulderBg;
           ctx.fillRect(0, 0, ROAD_W, ROAD_H);
 
-          // Asphalt road surface
+          // Progressive roadside trees & distance marker lights along shoulders
+          const scrollOffset = (me.distance * 1.4) % 60;
+          const sceneryScroll = (me.distance * 1.4) % 120;
+          for (let y = -120; y < ROAD_H + 120; y += 120) {
+            const sy = y + sceneryScroll;
+            // Left & right stylized trees/shrubs
+            ctx.fillStyle = theme.treeColor;
+            ctx.beginPath();
+            ctx.arc(54, sy, 20, 0, Math.PI * 2);
+            ctx.arc(ROAD_W - 54, sy + 50, 20, 0, Math.PI * 2);
+            ctx.fill();
+
+            // Shoulder accent light posts
+            ctx.fillStyle = theme.postGlow;
+            ctx.fillRect(102, sy - 4, 8, 8);
+            ctx.fillRect(ROAD_W - 110, sy + 46, 8, 8);
+          }
+
+          // Asphalt road surface (unchanged width & lanes)
           const roadLeft = 140;
           const roadWidth = ROAD_W - 280;
           ctx.fillStyle = '#1E293B';
           ctx.fillRect(roadLeft, 0, roadWidth, ROAD_H);
 
           // Curbs
-          const scrollOffset = (me.distance * 1.4) % 60;
           for (let y = -60; y < ROAD_H + 60; y += 30) {
             const stripe = Math.floor((y + scrollOffset) / 30) % 2 === 0;
             ctx.fillStyle = stripe ? '#EF4444' : '#F8FAFC';
@@ -355,7 +809,36 @@ export const RacingArena: React.FC<RacingArenaProps> = ({
           });
           ctx.setLineDash([]);
 
-          // Finish line check when near goal
+          // 1,500m Checkpoint Milestone Lines & Shoulder Signs
+          for (let cp = CHECKPOINT_INTERVAL; cp < TRACK_GOAL; cp += CHECKPOINT_INTERVAL) {
+            const cpRelY = ROAD_H - 95 - (cp - me.distance) * 1.4;
+            if (cpRelY < -50 || cpRelY > ROAD_H + 50) continue;
+            ctx.fillStyle = 'rgba(56, 189, 248, 0.28)';
+            ctx.fillRect(roadLeft, cpRelY - 6, roadWidth, 12);
+            ctx.strokeStyle = '#38BDF8';
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.moveTo(roadLeft, cpRelY);
+            ctx.lineTo(roadLeft + roadWidth, cpRelY);
+            ctx.stroke();
+
+            ctx.fillStyle = '#020617';
+            ctx.beginPath();
+            ctx.roundRect(12, cpRelY - 14, 102, 28, 6);
+            ctx.roundRect(ROAD_W - 114, cpRelY - 14, 102, 28, 6);
+            ctx.fill();
+            ctx.strokeStyle = '#38BDF8';
+            ctx.lineWidth = 1.5;
+            ctx.stroke();
+
+            ctx.fillStyle = '#E0F2FE';
+            ctx.font = 'bold 11px sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillText(`${cp}m CHECK`, 63, cpRelY + 4);
+            ctx.fillText(`${cp}m CHECK`, ROAD_W - 63, cpRelY + 4);
+          }
+
+          // Finish line check when near goal (7,500m)
           const finishRelY = ROAD_H - 95 - (TRACK_GOAL - me.distance) * 1.4;
           if (finishRelY > -40 && finishRelY < ROAD_H + 40) {
             for (let cx = roadLeft; cx < roadLeft + roadWidth; cx += 26) {
@@ -387,21 +870,47 @@ export const RacingArena: React.FC<RacingArenaProps> = ({
             }
           }
 
+          // Moving AI Traffic Vehicles
+          for (const veh of trafficRef.current) {
+            const relY = ROAD_H - 95 - (veh.distance - me.distance) * 1.4;
+            if (relY < -70 || relY > ROAD_H + 70) continue;
+            const vx = roadLeft + roadWidth / 2 + veh.laneX * (roadWidth * 0.44);
+            drawTrafficVehicle(ctx, vx, relY, veh);
+          }
+
           // Render ALL racers relative to camera
           racersList.forEach((r) => {
             const rx = roadLeft + roadWidth / 2 + r.laneX * (roadWidth * 0.44);
             const ry = ROAD_H - 95 - (r.distance - me.distance) * 1.4;
             if (ry >= -50 && ry <= ROAD_H + 60) {
+              const fx = getRacerEffect(r.uid);
+              const isSlowed = nowMs < fx.slowUntil || r.speed < 105;
+              const isInvuln = nowMs < fx.invulnUntil;
               drawCar(
                 ctx,
                 rx,
                 ry,
                 r.color,
                 `${r.role} ${r.name}`,
-                r.uid === actor.uid ? controlsRef.current.boost && r.nitro > 4 : r.speed > 220
+                r.uid === actor.uid ? controlsRef.current.boost && r.nitro > 4 : r.speed > 220,
+                isSlowed,
+                isInvuln,
+                nowMs
               );
             }
           });
+
+          // Impact spark particles
+          for (const p of sparksRef.current) {
+            ctx.globalAlpha = Math.max(0, p.life / p.maxLife);
+            ctx.fillStyle = p.color;
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, 3.2, 0, Math.PI * 2);
+            ctx.fill();
+          }
+          ctx.globalAlpha = 1;
+
+          ctx.restore();
         }
       }
 
