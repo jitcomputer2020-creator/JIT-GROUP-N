@@ -154,6 +154,13 @@ service cloud.firestore {
         allow create, update: if isValidDocId(roomCode) && isValidDocWrite(signalId);
         allow delete: if isValidDocId(roomCode) && isValidExistingDoc(signalId);
       }
+
+      match /messages/{messageId} {
+        allow get: if isValidDocId(roomCode) && isValidDocId(messageId);
+        allow list: if isValidDocId(roomCode) && isBoundedQuery();
+        allow create, update: if isValidDocId(roomCode) && isValidDocWrite(messageId);
+        allow delete: if isValidDocId(roomCode) && isValidExistingDoc(messageId);
+      }
     }
 
     // 10b. Real-Time Tank Battle 2D Per-Player Position Sync (/tankMatches)

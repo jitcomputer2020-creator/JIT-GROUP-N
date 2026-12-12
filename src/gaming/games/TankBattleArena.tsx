@@ -19,6 +19,7 @@ import {
   GameRoomDoc,
   GamingActor,
   TankLiveBullet,
+  TankLiveHitEvent,
   TankLiveState,
   TankPowerUpItem,
 } from '../types';
@@ -32,6 +33,8 @@ const ARENA_W = 1600;
 const ARENA_H = 1200;
 const TANK_RADIUS = 24;
 const BULLET_SPEED = 560;
+const HIT_DAMAGE = 20;
+const SPAWN_SHIELD_MS = 2000;
 const KILL_TARGET = 5;
 const SYNC_INTERVAL_MS = 80;
 
@@ -191,10 +194,15 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
   const myRole: 'P1' | 'P2' = mySeatIdx === 0 ? 'P1' : 'P2';
   const opponentSeat = safeSeats.find((s) => s.uid !== actor.uid);
 
-  const localTankRef = useRef<TankLiveState>(
+  const initialLocalTank =
     sanitizeTankState(room.liveTanks?.[actor.uid], actor.uid, myRole) ||
-      createTankSpawn(actor.uid, actor.name, myRole)
-  );
+    createTankSpawn(actor.uid, actor.name, myRole);
+  if (initialLocalTank.shieldUntil > Date.now() + SPAWN_SHIELD_MS) {
+    initialLocalTank.shieldUntil = Date.now() + SPAWN_SHIELD_MS;
+  }
+  const localTankRef = useRef<TankLiveState>(initialLocalTank);
+  const localHpRef = useRef<number>(initialLocalTank.hp);
+  const localKillsRef = useRef<number>(initialLocalTank.kills);
   const botTankRef = useRef<TankLiveState>(
     sanitizeTankState(room.liveTanks?.[BOT_UID], BOT_UID, 'P2') ||
       createTankSpawn(BOT_UID, opponentSeat?.name || 'JIT AI Rival', 'P2')
@@ -204,10 +212,15 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
   const remoteTanksTargetRef = useRef<Record<string, TankLiveState>>({});
   const smoothedRemoteTanksRef = useRef<Record<string, TankLiveState>>({});
 
-  // Local shooter bullets vs live simulated remote bullets (per-uid channels)
+  // Local shooter bullets vs live simulated remote bullets (per-uid channels) & deduplicated hits/KOs
   const localBulletsRef = useRef<TankLiveBullet[]>([]);
   const remoteBulletsSimRef = useRef<Map<string, TankLiveBullet>>(new Map());
   const seenRemoteHitsRef = useRef<Set<string>>(new Set());
+  const myCombatEventsRef = useRef<TankLiveHitEvent[]>([]);
+  const processedHitIdsRef = useRef<Set<string>>(new Set());
+  const processedKoIdsRef = useRef<Set<string>>(new Set());
+  const lastResetKeyRef = useRef<string>(`${room.roomCode}:${String(room.boardState?.roundId || '')}`);
+  const flushSyncRef = useRef<(nowMs: number) => void>(() => {});
 
   const enemyBotsRef = useRef<EnemyBot[]>(createInitialEnemyBots());
   const brokenBricksRef = useRef<Record<string, boolean>>(room.boardState?.bricksBroken || {});
@@ -254,24 +267,101 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
     return () => window.clearTimeout(focusTimer);
   }, [room.roomCode, room.status]);
 
-  // Reset local state cleanly on new round / rematch
+  // Reset local state ONLY when roomCode or roundId changes (rematch / new match)
   const roundId = String(room.boardState?.roundId || '');
   useEffect(() => {
+    const resetKey = `${room.roomCode}:${roundId}`;
+    if (lastResetKeyRef.current === resetKey) return;
+    lastResetKeyRef.current = resetKey;
+    const nowMs = Date.now();
     finishReportedRef.current = false;
-    localTankRef.current = createTankSpawn(actor.uid, actor.name, myRole);
-    botTankRef.current = createTankSpawn(
+    const fresh = createTankSpawn(actor.uid, actor.name, myRole, nowMs);
+    fresh.shieldUntil = nowMs + SPAWN_SHIELD_MS;
+    localTankRef.current = fresh;
+    localHpRef.current = 100;
+    localKillsRef.current = 0;
+    const freshBot = createTankSpawn(
       BOT_UID,
       roomRef.current?.seats?.[1]?.name || 'JIT AI Rival',
-      'P2'
+      'P2',
+      nowMs
     );
+    freshBot.shieldUntil = nowMs + SPAWN_SHIELD_MS;
+    botTankRef.current = freshBot;
     localBulletsRef.current = [];
     remoteBulletsSimRef.current.clear();
     seenRemoteHitsRef.current.clear();
+    myCombatEventsRef.current = [];
+    processedHitIdsRef.current.clear();
+    processedKoIdsRef.current.clear();
     smoothedRemoteTanksRef.current = {};
     enemyBotsRef.current = createInitialEnemyBots();
     brokenBricksRef.current = {};
     powerUpsRef.current = createInitialTankPowerUps();
-  }, [roundId, actor.uid, actor.name, myRole]);
+  }, [room.roomCode, roundId, actor.uid, actor.name, myRole]);
+
+  const applyDamageToLocalPlayer = (
+    damage: number,
+    attackerUid: string,
+    bulletId: string,
+    nowMs: number
+  ) => {
+    const me = localTankRef.current;
+    if (!me.isAlive || me.shieldUntil > nowMs || roomRef.current?.status === 'finished') return;
+    if (processedHitIdsRef.current.has(bulletId)) return;
+    processedHitIdsRef.current.add(bulletId);
+
+    const nextHp = Math.max(0, localHpRef.current - damage);
+    localHpRef.current = nextHp;
+    me.hp = nextHp;
+
+    if (nextHp === 0) {
+      soundFx.playExplosion();
+      me.isAlive = false;
+      me.respawnAt = nowMs + 2000;
+      if (attackerUid === BOT_UID && isHost && roomRef.current?.isBotMatch) {
+        botTankRef.current.kills += 1;
+        botTankRef.current.score += 100;
+      } else if (attackerUid && attackerUid !== actor.uid && !attackerUid.startsWith('ebot_')) {
+        myCombatEventsRef.current = [
+          ...myCombatEventsRef.current.slice(-14),
+          {
+            id: `ko_${bulletId}`,
+            kind: 'ko',
+            bulletId,
+            attackerUid,
+            targetUid: actor.uid,
+            dmg: damage,
+            ts: nowMs,
+          },
+        ];
+      }
+    } else {
+      soundFx.playError();
+    }
+
+    setHudState((prev) => ({
+      ...prev,
+      myHp: localHpRef.current,
+      myKills: localKillsRef.current,
+    }));
+    flushSyncRef.current(nowMs);
+  };
+
+  const creditKillToLocalPlayer = (koId: string, nowMs: number) => {
+    if (processedKoIdsRef.current.has(koId)) return;
+    processedKoIdsRef.current.add(koId);
+    localKillsRef.current += 1;
+    localTankRef.current.kills = localKillsRef.current;
+    localTankRef.current.score += 100;
+    soundFx.playExplosion();
+    setHudState((prev) => ({
+      ...prev,
+      myHp: localHpRef.current,
+      myKills: localKillsRef.current,
+    }));
+    flushSyncRef.current(nowMs);
+  };
 
   // Ingest live Firestore snapshot updates safely (no undefined slot crashes)
   useEffect(() => {
@@ -287,7 +377,8 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
       nextTargets[clean.uid] = clean;
 
       if (clean.uid === actor.uid) {
-        if (clean.kills > localTankRef.current.kills) {
+        if (clean.kills > localKillsRef.current) {
+          localKillsRef.current = clean.kills;
           localTankRef.current.kills = clean.kills;
           localTankRef.current.score = Math.max(localTankRef.current.score, clean.score);
         }
@@ -297,8 +388,21 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
     });
     remoteTanksTargetRef.current = nextTargets;
 
-    // Collect bullets from per-uid channels (plus legacy liveBullets array if any)
+    // Process incoming deduplicated hit / KO events from opponent
     const nowMs = Date.now();
+    if (room.liveHitsByUid && typeof room.liveHitsByUid === 'object') {
+      Object.values(room.liveHitsByUid).forEach((arr) => {
+        if (!Array.isArray(arr)) return;
+        arr.forEach((ev) => {
+          if (!ev || !ev.id || nowMs - (ev.ts || 0) > 5000) return;
+          if (ev.kind === 'hit' && ev.targetUid === actor.uid) {
+            applyDamageToLocalPlayer(ev.dmg || HIT_DAMAGE, ev.attackerUid, ev.bulletId, nowMs);
+          } else if (ev.kind === 'ko' && ev.attackerUid === actor.uid) {
+            creditKillToLocalPlayer(ev.id, nowMs);
+          }
+        });
+      });
+    }
     const incomingBullets: TankLiveBullet[] = [];
     if (room.liveBulletsByUid && typeof room.liveBulletsByUid === 'object') {
       Object.values(room.liveBulletsByUid).forEach((arr) => {
@@ -413,18 +517,23 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
     };
   }, [actor.uid]);
 
-  // Periodic ~80ms Firestore `liveTanks.{uid}` + `liveBulletsByUid.{uid}` sync
+  // Periodic ~80ms Firestore `liveTanks.{uid}` + `liveBulletsByUid.{uid}` + `liveHitsByUid.{uid}` sync
   useEffect(() => {
-    if (room.status === 'finished') return;
-    const interval = window.setInterval(() => {
+    const flushNow = (nowMs = Date.now()) => {
       const liveRoom = roomRef.current;
       if (!liveRoom || liveRoom.status === 'finished') return;
-      const nowMs = Date.now();
-      const myTank = localTankRef.current;
+      const myTank: TankLiveState = {
+        ...localTankRef.current,
+        hp: localHpRef.current,
+        kills: localKillsRef.current,
+      };
       const myBullets = localBulletsRef.current.filter((b) => nowMs - b.createdAt < 2100);
+      myCombatEventsRef.current = myCombatEventsRef.current
+        .filter((ev) => nowMs - ev.ts < 4500)
+        .slice(-16);
 
       const winnerUid =
-        myTank.kills >= KILL_TARGET
+        localKillsRef.current >= KILL_TARGET
           ? actor.uid
           : isHost && liveRoom.isBotMatch && botTankRef.current.kills >= KILL_TARGET
           ? BOT_UID
@@ -434,7 +543,10 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
         roomCode: liveRoom.roomCode,
         uid: actor.uid,
         tank: myTank,
-        bullets: myBullets.filter((b) => b.ownerUid === actor.uid || (isHost && b.ownerUid.startsWith('eb_'))),
+        bullets: myBullets.filter(
+          (b) => b.ownerUid === actor.uid || (isHost && b.ownerUid.startsWith('ebot_'))
+        ),
+        hits: myCombatEventsRef.current,
         ...(isHost
           ? {
               boardPatch: {
@@ -457,9 +569,18 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
           winnerUid,
         });
       }
+    };
+    flushSyncRef.current = flushNow;
+
+    if (room.status === 'finished') return;
+    const interval = window.setInterval(() => {
+      flushNow(Date.now());
     }, SYNC_INTERVAL_MS);
 
-    return () => window.clearInterval(interval);
+    return () => {
+      flushSyncRef.current = () => {};
+      window.clearInterval(interval);
+    };
   }, [room.roomCode, room.status, actor.uid, isHost]);
 
   // 60FPS Physics, Interpolation & Renderer Loop
@@ -502,18 +623,22 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
         return;
       }
 
-      // 1. Update local player tank immediately at 60 FPS
+      // 1. Update local player tank immediately at 60 FPS (use liveHpRef & localKillsRef)
       const me = localTankRef.current;
+      me.hp = localHpRef.current;
+      me.kills = localKillsRef.current;
       if (liveRoom.status !== 'finished') {
         if (!me.isAlive && me.respawnAt > 0 && nowMs >= me.respawnAt) {
           const spawn = createTankSpawn(actor.uid, actor.name, myRole, nowMs);
           me.x = spawn.x;
           me.y = spawn.y;
           me.angle = spawn.angle;
+          localHpRef.current = 100;
           me.hp = 100;
           me.isAlive = true;
-          me.shieldUntil = nowMs + 3000;
+          me.shieldUntil = nowMs + SPAWN_SHIELD_MS;
           me.respawnAt = 0;
+          flushSyncRef.current(nowMs);
         }
         if (me.isAlive) {
           const k = keysRef.current;
@@ -583,7 +708,7 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
           botTank.y = respawn.y;
           botTank.hp = 100;
           botTank.isAlive = true;
-          botTank.shieldUntil = nowMs + 3000;
+          botTank.shieldUntil = nowMs + SPAWN_SHIELD_MS;
           botTank.respawnAt = 0;
         }
         if (botTank.isAlive && liveRoom.status !== 'finished') {
@@ -705,23 +830,45 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
           if (!t.isAlive || b.ownerUid === t.uid || t.shieldUntil > nowMs) continue;
           if (Math.hypot(b.x - t.x, b.y - t.y) < TANK_RADIUS + 4) {
             consumed = true;
-            if (t.uid === BOT_UID && isHost) {
-              t.hp = Math.max(0, t.hp - 25);
+            if (t.uid === actor.uid) {
+              // Enemy bot or Host AI rival bullet hits local player
+              applyDamageToLocalPlayer(HIT_DAMAGE, b.ownerUid, b.id, nowMs);
+            } else if (t.uid === BOT_UID && isHost) {
+              t.hp = Math.max(0, t.hp - HIT_DAMAGE);
               if (t.hp === 0) {
                 t.isAlive = false;
-                t.respawnAt = nowMs + 2500;
+                t.respawnAt = nowMs + 2000;
                 if (b.ownerUid === actor.uid) {
-                  me.kills += 1;
-                  me.score += 100;
-                  soundFx.playWin();
+                  creditKillToLocalPlayer(`ko_${b.id}`, nowMs);
                 }
+              } else if (b.ownerUid === actor.uid) {
+                soundFx.playCapture();
               }
-            } else if (b.ownerUid === actor.uid && t.uid !== actor.uid) {
-              me.score += 20;
-              if (t.hp <= 25) {
-                me.kills += 1;
-                me.score += 100;
-                soundFx.playWin();
+            } else if (t.uid !== actor.uid) {
+              // Bullet hit remote player: emit deduplicated hit event so victim takes -20 HP cleanly
+              if (b.ownerUid === actor.uid || (isHost && b.ownerUid.startsWith('ebot_'))) {
+                const nextEstHp = Math.max(0, t.hp - HIT_DAMAGE);
+                t.hp = nextEstHp;
+                if (nextEstHp === 0) {
+                  t.isAlive = false;
+                }
+                myCombatEventsRef.current = [
+                  ...myCombatEventsRef.current.slice(-14),
+                  {
+                    id: `hit_${b.id}`,
+                    kind: 'hit',
+                    bulletId: b.id,
+                    attackerUid: b.ownerUid,
+                    targetUid: t.uid,
+                    dmg: HIT_DAMAGE,
+                    ts: nowMs,
+                  },
+                ];
+                if (b.ownerUid === actor.uid) {
+                  me.score += 20;
+                  soundFx.playCapture();
+                }
+                flushSyncRef.current(nowMs);
               }
             }
             break;
@@ -761,12 +908,7 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
         ) {
           seenRemoteHitsRef.current.add(id);
           remoteBulletsSimRef.current.delete(id);
-          me.hp = Math.max(0, me.hp - 25);
-          soundFx.playError();
-          if (me.hp === 0) {
-            me.isAlive = false;
-            me.respawnAt = nowMs + 2500;
-          }
+          applyDamageToLocalPlayer(HIT_DAMAGE, rb.ownerUid, id, nowMs);
         }
       });
 
@@ -957,8 +1099,8 @@ export const TankBattleArena: React.FC<TankBattleArenaProps> = ({
         lastHudUpdate = nowPerf;
         setHudState({
           tanksList: allTanks,
-          myHp: me.hp,
-          myKills: me.kills,
+          myHp: localHpRef.current,
+          myKills: localKillsRef.current,
           shieldLeftSec: Math.max(0, Math.ceil((me.shieldUntil - nowMs) / 1000)),
           rapidLeftSec: Math.max(0, Math.ceil((me.rapidUntil - nowMs) / 1000)),
           speedLeftSec: Math.max(0, Math.ceil((me.speedUntil - nowMs) / 1000)),

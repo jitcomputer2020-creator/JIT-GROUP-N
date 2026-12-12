@@ -22,6 +22,8 @@ import {
   Info,
   Loader2,
   MessageSquare,
+  Mic,
+  MicOff,
   Play,
   RotateCcw,
   Send,
@@ -62,9 +64,14 @@ import {
   rematchGameRoom,
   resolveGamingActor,
   runSelfDiagnosticCheck,
-  sendRoomChatMessage,
   sendRoomReactionEmoji,
 } from './roomService';
+import {
+  GameRoomChatMessage,
+  sendGameRoomMessage,
+  subscribeGameRoomMessages,
+} from './roomCommsService';
+import { useGameRoomVoice } from './useGameRoomVoice';
 import { useGameRoom } from './useGameRoom';
 import {
   executeCarromBotOrAutoTurn,
@@ -84,6 +91,7 @@ interface GamingHubProps {
 }
 
 const QUICK_EMOJIS = ['🔥', '👏', '😂', '🎯', '⚡', '🏆'];
+const QUICK_CHAT_PRESETS = ['Good luck!', 'Nice shot!', 'Rematch?', 'GG!'];
 
 export const GamingHub: React.FC<GamingHubProps> = () => {
   const { currentUser, registeredProfiles, awardGameResult } = useAuth();
@@ -116,9 +124,23 @@ export const GamingHub: React.FC<GamingHubProps> = () => {
   const [copiedRoom, setCopiedRoom] = useState(false);
   const [chatOpen, setChatOpen] = useState(false);
   const [chatText, setChatText] = useState('');
+  const [roomMessages, setRoomMessages] = useState<GameRoomChatMessage[]>([]);
+  const [unreadChatCount, setUnreadChatCount] = useState(0);
   const [toastMsg, setToastMsg] = useState('');
 
   const awardedKeysRef = useRef<Set<string>>(new Set());
+  const chatOpenRef = useRef(chatOpen);
+  const seenMsgIdsRef = useRef<Set<string>>(new Set());
+  const initialMsgLoadedRef = useRef(false);
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    chatOpenRef.current = chatOpen;
+    if (chatOpen) {
+      setUnreadChatCount(0);
+      roomMessages.forEach((m) => seenMsgIdsRef.current.add(m.id));
+    }
+  }, [chatOpen, roomMessages]);
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -154,6 +176,74 @@ export const GamingHub: React.FC<GamingHubProps> = () => {
       showToast('Room ended or closed.');
     },
   });
+
+  const localSeatRole = useMemo<'P1' | 'P2' | undefined>(() => {
+    if (!room?.seats?.length) return undefined;
+    const myIdx = room.seats.findIndex((s) => s.uid === actor.uid);
+    if (myIdx === 0) return 'P1';
+    if (myIdx >= 1) return 'P2';
+    return undefined;
+  }, [room?.seats, actor.uid]);
+
+  const voice = useGameRoomVoice({
+    roomCode: activeRoomCode,
+    actor,
+    localRole: localSeatRole,
+    enabled: Boolean(activeRoomCode),
+  });
+
+  useEffect(() => {
+    setSoundMuted(!voice.isSpeakerEnabled);
+  }, [voice.isSpeakerEnabled]);
+
+  useEffect(() => {
+    if (voice.voiceError) {
+      showToast(voice.voiceError);
+      voice.clearVoiceError();
+    }
+  }, [voice, showToast]);
+
+  // Real-time subscription to `game_rooms/{roomCode}/messages`
+  useEffect(() => {
+    setRoomMessages([]);
+    setUnreadChatCount(0);
+    setChatOpen(false);
+    seenMsgIdsRef.current.clear();
+    initialMsgLoadedRef.current = false;
+
+    if (!activeRoomCode) return;
+    const unsub = subscribeGameRoomMessages(activeRoomCode, (msgs) => {
+      setRoomMessages(msgs);
+      if (!initialMsgLoadedRef.current) {
+        initialMsgLoadedRef.current = true;
+        msgs.forEach((m) => seenMsgIdsRef.current.add(m.id));
+        return;
+      }
+      if (chatOpenRef.current) {
+        msgs.forEach((m) => seenMsgIdsRef.current.add(m.id));
+        setUnreadChatCount(0);
+      } else {
+        let addedUnread = 0;
+        msgs.forEach((m) => {
+          if (!seenMsgIdsRef.current.has(m.id)) {
+            seenMsgIdsRef.current.add(m.id);
+            if (m.senderUid !== actor.uid) addedUnread += 1;
+          }
+        });
+        if (addedUnread > 0) {
+          setUnreadChatCount((c) => c + addedUnread);
+          soundFx.playChatPing();
+        }
+      }
+    });
+    return () => unsub();
+  }, [activeRoomCode, actor.uid]);
+
+  useEffect(() => {
+    if (chatOpen) {
+      chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    }
+  }, [chatOpen, roomMessages.length]);
 
   // Auto-handle incoming friend invite deep-link from Messages / Notifications
   useEffect(() => {
@@ -436,7 +526,12 @@ export const GamingHub: React.FC<GamingHubProps> = () => {
     if (!room || !chatText.trim()) return;
     const msg = chatText.trim();
     setChatText('');
-    await sendRoomChatMessage(room.roomCode, actor, msg);
+    await sendGameRoomMessage({ roomCode: room.roomCode, actor, text: msg });
+  };
+
+  const handleSendQuickChat = async (preset: string) => {
+    if (!room) return;
+    await sendGameRoomMessage({ roomCode: room.roomCode, actor, text: preset });
   };
 
   // ============================================================================
@@ -522,19 +617,70 @@ export const GamingHub: React.FC<GamingHubProps> = () => {
             <button
               type="button"
               onClick={() => setChatOpen((v) => !v)}
-              className="px-2.5 py-1.5 min-h-[36px] rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold flex items-center gap-1 transition-colors"
+              aria-label="Toggle Room Chat"
+              title="In-Game Chat"
+              className={`relative px-2.5 py-1.5 min-h-[36px] rounded-xl text-xs font-bold flex items-center gap-1 transition-colors ${
+                chatOpen
+                  ? 'bg-blue-600 text-white shadow-sm'
+                  : 'bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200'
+              }`}
             >
               <MessageSquare className="w-3.5 h-3.5" />
-              <span>{room.chatMessages?.length || 0}</span>
+              <span>{roomMessages.length}</span>
+              {unreadChatCount > 0 && !chatOpen && (
+                <span className="ml-0.5 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-500 text-white text-[10px] font-black inline-flex items-center justify-center leading-none">
+                  {unreadChatCount > 9 ? '9+' : unreadChatCount}
+                </span>
+              )}
             </button>
 
             <button
               type="button"
-              onClick={handleToggleSound}
-              className="p-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200"
-              aria-label="Toggle Sound"
+              onClick={() => void voice.toggleMic()}
+              disabled={voice.isConnectingMic}
+              aria-label={voice.isMicEnabled ? 'Mute Microphone' : 'Unmute Microphone'}
+              title={
+                voice.isMicEnabled
+                  ? voice.isSpeaking
+                    ? 'Speaking Live — Tap to Mute'
+                    : 'Mic Live — Tap to Mute'
+                  : 'Mic Muted — Tap to Talk Live'
+              }
+              className={`p-2 min-h-[36px] min-w-[36px] rounded-xl flex items-center justify-center transition-all ${
+                voice.isMicEnabled
+                  ? `bg-emerald-500 hover:bg-emerald-600 text-white ${
+                      voice.isSpeaking
+                        ? 'ring-2 ring-emerald-400 ring-offset-1 dark:ring-offset-slate-900 shadow-[0_0_12px_rgba(16,185,129,0.55)]'
+                        : ''
+                    }`
+                  : 'bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200'
+              }`}
             >
-              {soundMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+              {voice.isConnectingMic ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : voice.isMicEnabled ? (
+                <Mic className="w-4 h-4" />
+              ) : (
+                <MicOff className="w-4 h-4" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={voice.toggleSpeaker}
+              aria-label={voice.isSpeakerEnabled ? 'Mute Speaker Audio' : 'Unmute Speaker Audio'}
+              title={voice.isSpeakerEnabled ? 'Speaker On — Tap to Mute' : 'Speaker Muted — Tap to Unmute'}
+              className={`p-2 min-h-[36px] min-w-[36px] rounded-xl flex items-center justify-center transition-colors ${
+                voice.isSpeakerEnabled
+                  ? 'bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200'
+                  : 'bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 border border-rose-200 dark:border-rose-800'
+              }`}
+            >
+              {voice.isSpeakerEnabled ? (
+                <Volume2 className="w-4 h-4" />
+              ) : (
+                <VolumeX className="w-4 h-4" />
+              )}
             </button>
           </div>
         </div>
@@ -649,44 +795,96 @@ export const GamingHub: React.FC<GamingHubProps> = () => {
         )}
 
         {chatOpen && (
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-4 space-y-3">
-            <div className="flex items-center justify-between">
-              <h4 className="text-xs font-extrabold uppercase tracking-wider text-slate-500">
-                Room #{room.roomCode} Chat
-              </h4>
+          <div
+            className="fixed right-3 bottom-3 sm:right-5 sm:bottom-5 z-50 w-[min(92vw,360px)] bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border border-slate-200 dark:border-slate-700 rounded-3xl p-4 shadow-2xl space-y-3"
+            role="dialog"
+            aria-label={`Room ${room.roomCode} In-Game Chat`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <MessageSquare className="w-4 h-4 text-blue-600 shrink-0" />
+                <h4 className="text-xs font-extrabold uppercase tracking-wider text-slate-800 dark:text-slate-100 truncate">
+                  Room #{room.roomCode} Chat
+                </h4>
+                {voice.voicePeers.some((p) => p.micEnabled) && (
+                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400 text-[10px] font-bold">
+                    <Mic className="w-2.5 h-2.5" />
+                    Live
+                  </span>
+                )}
+              </div>
               <button
                 type="button"
                 onClick={() => setChatOpen(false)}
-                className="text-slate-400 hover:text-slate-600"
+                className="p-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-500 hover:text-slate-800 dark:hover:text-white transition-colors"
+                aria-label="Close Room Chat"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="max-h-40 overflow-y-auto space-y-1.5 pr-1">
-              {(room.chatMessages || []).length === 0 ? (
-                <p className="text-xs text-slate-400">No messages yet. Say hello!</p>
+
+            <div className="min-h-[140px] max-h-[220px] overflow-y-auto space-y-2 pr-1">
+              {roomMessages.length === 0 ? (
+                <p className="text-xs text-slate-400 text-center py-8">
+                  No messages yet. Say hello or tap a quick message below!
+                </p>
               ) : (
-                room.chatMessages.map((m) => (
-                  <div key={m.id} className="text-xs">
-                    <span className="font-bold text-slate-900 dark:text-white mr-1.5">
-                      {m.senderName}:
-                    </span>
-                    <span className="text-slate-600 dark:text-slate-300">{m.text}</span>
-                  </div>
-                ))
+                roomMessages.map((m) => {
+                  const isMine = m.senderUid === actor.uid;
+                  return (
+                    <div
+                      key={m.id}
+                      className={`flex flex-col ${isMine ? 'items-end' : 'items-start'}`}
+                    >
+                      <span className="text-[10px] font-semibold text-slate-400 mb-0.5 px-1">
+                        {isMine ? 'You' : m.senderName}
+                      </span>
+                      <div
+                        className={`px-3 py-1.5 rounded-2xl text-xs max-w-[85%] break-words ${
+                          isMine
+                            ? 'bg-blue-600 text-white rounded-br-sm'
+                            : 'bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-100 rounded-bl-sm'
+                        }`}
+                      >
+                        {m.text}
+                      </div>
+                    </div>
+                  );
+                })
               )}
+              <div ref={chatEndRef} />
             </div>
+
+            {/* One-Tap Quick-Chat Presets */}
+            <div className="flex flex-wrap gap-1.5 pt-1 border-t border-slate-100 dark:border-slate-800">
+              {QUICK_CHAT_PRESETS.map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => void handleSendQuickChat(preset)}
+                  className="px-2.5 py-1 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-blue-50 dark:hover:bg-blue-950/50 hover:text-blue-600 dark:hover:text-blue-400 text-[11px] font-bold text-slate-700 dark:text-slate-200 transition-colors"
+                >
+                  {preset}
+                </button>
+              ))}
+            </div>
+
             <form onSubmit={handleSendChat} className="flex gap-2">
               <input
                 type="text"
                 value={chatText}
+                maxLength={240}
                 onChange={(e) => setChatText(e.target.value)}
-                placeholder="Type a message..."
-                className="flex-1 px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs text-slate-900 dark:text-white outline-none"
+                onKeyDown={(e) => e.stopPropagation()}
+                onKeyUp={(e) => e.stopPropagation()}
+                placeholder="Send message to room..."
+                className="flex-1 min-w-0 px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white outline-none focus:border-blue-500"
               />
               <button
                 type="submit"
-                className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center gap-1"
+                disabled={!chatText.trim()}
+                className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-45 text-white text-xs font-bold flex items-center gap-1 transition-colors"
+                aria-label="Send Room Message"
               >
                 <Send className="w-3.5 h-3.5" />
               </button>

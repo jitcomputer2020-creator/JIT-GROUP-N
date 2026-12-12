@@ -46,6 +46,7 @@ import {
   RoomChatEntry,
   RoomReactionEntry,
   TankLiveBullet,
+  TankLiveHitEvent,
   TankLiveState,
   TankPowerUpItem,
 } from './types';
@@ -463,7 +464,7 @@ export async function createGameRoom(params: {
     turnStartedAt: nowMs,
     diceValue: null,
     boardState: buildInitialBoardState(params.gameId),
-    ...(liveTanks ? { liveTanks, liveBullets: [], liveBulletsByUid: {} } : {}),
+    ...(liveTanks ? { liveTanks, liveBullets: [], liveBulletsByUid: {}, liveHitsByUid: {} } : {}),
     ...(liveRacers ? { liveRacers } : {}),
     scores,
     winnerUid: null,
@@ -805,6 +806,7 @@ export async function syncTankLiveFrame(params: {
   uid: string;
   tank: TankLiveState;
   bullets?: TankLiveBullet[];
+  hits?: TankLiveHitEvent[];
   boardPatch?: Record<string, any>;
   scoresPatch?: Record<string, number>;
   winnerUid?: string | null;
@@ -820,6 +822,9 @@ export async function syncTankLiveFrame(params: {
   };
   if (params.bullets) {
     payload[`liveBulletsByUid.${cleanUid}`] = params.bullets.slice(-18);
+  }
+  if (params.hits) {
+    payload[`liveHitsByUid.${cleanUid}`] = params.hits.slice(-16);
   }
   if (params.boardPatch) {
     Object.entries(params.boardPatch).forEach(([k, v]) => {
@@ -912,6 +917,8 @@ export async function rematchGameRoom(roomCode: string): Promise<GameRoomDoc | n
         });
         patch.liveTanks = nextTanks;
         patch.liveBullets = [];
+        patch.liveBulletsByUid = {};
+        patch.liveHitsByUid = {};
       }
       if (room.gameId === 'racing') {
         const nextRacers: Record<string, RacingRacerState> = {};

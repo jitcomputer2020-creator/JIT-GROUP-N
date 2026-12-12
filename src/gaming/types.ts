@@ -170,6 +170,16 @@ export interface TankLiveBullet {
   createdAt: number;
 }
 
+export interface TankLiveHitEvent {
+  id: string;
+  kind: 'hit' | 'ko';
+  bulletId: string;
+  attackerUid: string;
+  targetUid: string;
+  dmg: number;
+  ts: number;
+}
+
 export interface TankPowerUpItem {
   id: string;
   type: 'shield' | 'rapid' | 'speed';
@@ -227,6 +237,7 @@ export interface GameRoomDoc {
   liveTanks?: Record<string, TankLiveState>;
   liveBullets?: TankLiveBullet[];
   liveBulletsByUid?: Record<string, TankLiveBullet[]>;
+  liveHitsByUid?: Record<string, TankLiveHitEvent[]>;
   liveRacers?: Record<string, RacingRacerState>;
   scores: Record<string, number>;
   winnerUid: string | null;

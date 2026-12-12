@@ -774,6 +774,18 @@
       "schema": { "$ref": "#/entities/GameRoom" },
       "description": "Unified real-time JIT Gaming Arena rooms synced via Firestore."
     },
+    "/game_rooms/{roomCode}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Real-time in-game text and quick-preset messages inside an active game room."
+    },
+    "/game_rooms/{roomCode}/voice_peers/{peerId}": {
+      "schema": { "$ref": "#/entities/VoicePeer" },
+      "description": "Live WebRTC voice participant presence inside a game room."
+    },
+    "/game_rooms/{roomCode}/voice_signals/{signalId}": {
+      "schema": { "$ref": "#/entities/VoiceSignal" },
+      "description": "WebRTC SDP/ICE signaling documents inside a game room."
+    },
     "/matchmakingQueue/{ticketId}": {
       "schema": { "$ref": "#/entities/MatchmakingQueueEntry" },
       "description": "Real-time random matchmaking queue entries paired transactionally into shared game rooms."
