@@ -44,7 +44,11 @@ import {
   Megaphone,
   Sparkles,
   ShieldAlert,
+  Flag,
+  Ban,
 } from 'lucide-react';
+import { useBlockedUsers } from '../services/moderationService';
+import { ModerationActionModal, ModerationTarget } from '../components/compliance/ModerationActionModal';
 
 interface HomeViewProps {
   onNavigate: (tab: NavTab) => void;
@@ -102,6 +106,8 @@ export const HomeView: React.FC<HomeViewProps> = ({ onNavigate, onOpenStoryViewe
   const [isAddStoryOpen, setIsAddStoryOpen] = useState(false);
   const [activeMenuPostId, setActiveMenuPostId] = useState<string | null>(null);
   const [copiedPostId, setCopiedPostId] = useState<string | null>(null);
+  const [moderationTarget, setModerationTarget] = useState<ModerationTarget | null>(null);
+  const blockedUserIds = useBlockedUsers(currentUser?.id);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -267,6 +273,7 @@ export const HomeView: React.FC<HomeViewProps> = ({ onNavigate, onOpenStoryViewe
 
   const filteredPosts = posts.filter((p) => {
     if (isVideoContentExpired(p)) return false;
+    if (blockedUserIds.includes(p.authorId)) return false;
     if (activeCategory === 'all') return true;
     return p.category === activeCategory;
   });
@@ -657,15 +664,49 @@ export const HomeView: React.FC<HomeViewProps> = ({ onNavigate, onOpenStoryViewe
                           </button>
                         </>
                       ) : (
-                        <button
-                          onClick={() => {
-                            handleAuthorClick(post.authorId);
-                            setActiveMenuPostId(null);
-                          }}
-                          className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300"
-                        >
-                          <span>View Author Profile</span>
-                        </button>
+                        <>
+                          <button
+                            onClick={() => {
+                              handleAuthorClick(post.authorId);
+                              setActiveMenuPostId(null);
+                            }}
+                            className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300"
+                          >
+                            <span>View Author Profile</span>
+                          </button>
+                          <button
+                            onClick={() => {
+                              setModerationTarget({
+                                targetType: 'post',
+                                targetId: post.id,
+                                reportedUserId: post.authorId,
+                                reportedUserName: post.authorName,
+                                initialMode: 'report',
+                              });
+                              setActiveMenuPostId(null);
+                            }}
+                            className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-amber-50 dark:hover:bg-amber-950/40 text-amber-600 dark:text-amber-400"
+                          >
+                            <Flag className="w-3.5 h-3.5" />
+                            <span>Report Post / User</span>
+                          </button>
+                          <button
+                            onClick={() => {
+                              setModerationTarget({
+                                targetType: 'post',
+                                targetId: post.id,
+                                reportedUserId: post.authorId,
+                                reportedUserName: post.authorName,
+                                initialMode: 'block',
+                              });
+                              setActiveMenuPostId(null);
+                            }}
+                            className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-red-50 dark:hover:bg-red-950/40 text-red-600 dark:text-red-400"
+                          >
+                            <Ban className="w-3.5 h-3.5" />
+                            <span>Block User</span>
+                          </button>
+                        </>
                       )}
                       <button
                         onClick={() => {
@@ -1050,6 +1091,13 @@ export const HomeView: React.FC<HomeViewProps> = ({ onNavigate, onOpenStoryViewe
           </div>
         </div>
       )}
+
+      <ModerationActionModal
+        target={moderationTarget}
+        currentUserId={currentUser?.id || ''}
+        currentUserName={currentUser?.fullName || 'JIT Member'}
+        onClose={() => setModerationTarget(null)}
+      />
     </div>
   );
 };

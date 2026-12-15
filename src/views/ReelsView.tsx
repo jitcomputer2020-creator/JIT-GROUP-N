@@ -31,7 +31,12 @@ import {
   Video,
   ShieldAlert,
   Loader2,
+  MoreHorizontal,
+  Flag,
+  Ban,
 } from 'lucide-react';
+import { useBlockedUsers } from '../services/moderationService';
+import { ModerationActionModal, ModerationTarget } from '../components/compliance/ModerationActionModal';
 
 interface ReelsViewProps {
   onNavigate: (tab: NavTab) => void;
@@ -59,11 +64,16 @@ export const ReelsView: React.FC<ReelsViewProps> = ({ onNavigate }) => {
   const [isAddReelOpen, setIsAddReelOpen] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
+  const [showReelMenu, setShowReelMenu] = useState(false);
+  const [moderationTarget, setModerationTarget] = useState<ModerationTarget | null>(null);
+  const blockedUserIds = useBlockedUsers(currentUser?.id);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const touchStartYRef = useRef<number | null>(null);
 
-  const activeReels = reels.filter((r) => !isVideoContentExpired(r));
+  const activeReels = reels.filter(
+    (r) => !isVideoContentExpired(r) && !blockedUserIds.includes(r.creatorId)
+  );
   const safeIndex = Math.min(currentIndex, Math.max(0, activeReels.length - 1));
   const currentReel = activeReels[safeIndex] || activeReels[0];
 
@@ -213,6 +223,62 @@ export const ReelsView: React.FC<ReelsViewProps> = ({ onNavigate }) => {
             >
               {isMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
             </button>
+            {currentReel.creatorId !== currentUser?.id && (
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setShowReelMenu((prev) => !prev);
+                  }}
+                  className="p-2 rounded-full bg-black/65 hover:bg-black/80 transition-colors"
+                  aria-label="Reel options"
+                >
+                  <MoreHorizontal className="w-4 h-4" />
+                </button>
+                {showReelMenu && (
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    className="absolute right-0 top-10 z-30 w-44 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-xl py-1.5 text-xs text-slate-800 dark:text-slate-200 drop-shadow-none"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowReelMenu(false);
+                        setModerationTarget({
+                          targetType: 'reel',
+                          targetId: currentReel.id,
+                          reportedUserId: currentReel.creatorId,
+                          reportedUserName: currentReel.creatorName,
+                          initialMode: 'report',
+                        });
+                      }}
+                      className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-amber-50 dark:hover:bg-amber-950/40 text-amber-600 dark:text-amber-400"
+                    >
+                      <Flag className="w-3.5 h-3.5" />
+                      <span>Report Post / User</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowReelMenu(false);
+                        setModerationTarget({
+                          targetType: 'reel',
+                          targetId: currentReel.id,
+                          reportedUserId: currentReel.creatorId,
+                          reportedUserName: currentReel.creatorName,
+                          initialMode: 'block',
+                        });
+                      }}
+                      className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-red-50 dark:hover:bg-red-950/40 text-red-600 dark:text-red-400"
+                    >
+                      <Ban className="w-3.5 h-3.5" />
+                      <span>Block User</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
 
@@ -496,6 +562,13 @@ export const ReelsView: React.FC<ReelsViewProps> = ({ onNavigate }) => {
       <AddReelModal
         isOpen={isAddReelOpen}
         onClose={() => setIsAddReelOpen(false)}
+      />
+
+      <ModerationActionModal
+        target={moderationTarget}
+        currentUserId={currentUser?.id || ''}
+        currentUserName={currentUser?.fullName || 'JIT Member'}
+        onClose={() => setModerationTarget(null)}
       />
     </div>
   );

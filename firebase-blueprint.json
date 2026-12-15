@@ -739,6 +739,25 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "mediaId", "index", "data", "createdAt"]
+    },
+    "ModerationReport": {
+      "title": "ModerationReport",
+      "description": "User-submitted UGC safety report for posts, reels, chats, or profiles.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 4, "maxLength": 140, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reporterId": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "reporterName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "targetType": { "type": "string", "enum": ["post", "reel", "chat", "user"] },
+        "targetId": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "reportedUserId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "reportedUserName": { "type": "string", "maxLength": 120 },
+        "reason": { "type": "string", "enum": ["Spam", "Harassment", "Inappropriate Content"] },
+        "details": { "type": "string", "maxLength": 500 },
+        "status": { "type": "string", "enum": ["open", "reviewed", "resolved"] },
+        "createdAtMs": { "type": "integer" }
+      },
+      "required": ["id", "reporterId", "targetType", "targetId", "reportedUserId", "reason", "status", "createdAtMs"]
     }
   },
   "firestore": {
@@ -857,6 +876,10 @@
     "/matchmaking/{ticketId}": {
       "schema": { "$ref": "#/entities/MatchmakingQueueEntry" },
       "description": "Compatibility alias collection for matchmaking queue tickets."
+    },
+    "/moderation_reports/{reportId}": {
+      "schema": { "$ref": "#/entities/ModerationReport" },
+      "description": "Play Store UGC moderation reports filed by users for posts, reels, and chats."
     }
   }
 }

@@ -19,7 +19,12 @@ import {
   Trash2,
   AlertTriangle,
   X,
+  ShieldCheck,
+  ExternalLink,
 } from 'lucide-react';
+import { PrivacyPolicyModal } from '../components/compliance/PrivacyPolicyView';
+import { PwaInstallButton } from '../components/compliance/PwaInstallControl';
+import { clearLocalModerationForUser } from '../services/moderationService';
 
 interface SettingsViewProps {
   onNavigate: (tab: NavTab) => void;
@@ -38,8 +43,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [isAddressPublic, setIsAddressPublic] = useState(currentUser?.isAddressPublic || false);
   const [savedSuccess, setSavedSuccess] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
+  const [deleteConfirmText, setDeleteConfirmText] = useState('');
   const [deletingAccount, setDeletingAccount] = useState(false);
   const [deleteError, setDeleteError] = useState('');
+  const [showPrivacyModal, setShowPrivacyModal] = useState(false);
 
   const isProtectedDemoAccount = currentUser
     ? BUILT_IN_DEMO_PROFILE_IDS.has(currentUser.id)
@@ -56,11 +63,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   const handleConfirmDeleteAccount = async () => {
+    if (deleteConfirmText.trim().toUpperCase() !== 'DELETE') {
+      setDeleteError('Please type DELETE in the box below to confirm permanent deletion.');
+      return;
+    }
+    const deletingUid = currentUser?.id;
     setDeleteError('');
     setDeletingAccount(true);
     const res = await deleteOwnAccount();
     setDeletingAccount(false);
     if (res.success) {
+      clearLocalModerationForUser(deletingUid);
+      setDeleteConfirmText('');
       setShowDeleteConfirm(false);
       onNavigate('login');
     } else {
@@ -243,13 +257,51 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
       </section>
 
+      {/* 5b. Privacy Policy, Terms & App Install */}
+      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-5 sm:p-6 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="flex items-start gap-3">
+          <div className="p-2.5 rounded-2xl bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400 shrink-0">
+            <ShieldCheck className="w-5 h-5" />
+          </div>
+          <div className="space-y-1">
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+              Privacy Policy, Terms &amp; Community Safety
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Review how JIT GROUP handles phone login, microphone permissions, virtual points, and user safety.
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <PwaInstallButton />
+          <button
+            type="button"
+            onClick={() => setShowPrivacyModal(true)}
+            className="px-4 py-2.5 min-h-[44px] bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition-colors inline-flex items-center gap-1.5"
+          >
+            <ShieldCheck className="w-3.5 h-3.5" />
+            <span>Privacy Policy &amp; Terms</span>
+          </button>
+          <a
+            href="/privacy-policy"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="px-3.5 py-2.5 min-h-[44px] bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-semibold transition-colors inline-flex items-center gap-1"
+          >
+            <span>Public URL</span>
+            <ExternalLink className="w-3.5 h-3.5" />
+          </a>
+        </div>
+      </section>
+
       {/* 6. Permanent Account Deletion */}
       {currentUser && (
         <section className="bg-white dark:bg-slate-900 border border-red-200/80 dark:border-red-900/50 rounded-3xl p-5 sm:p-6 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="space-y-1">
             <h3 className="text-sm font-bold text-red-600 dark:text-red-400 flex items-center gap-1.5">
               <AlertTriangle className="w-4 h-4 shrink-0" />
-              <span>Permanent Account Deletion</span>
+              <span>Permanent Account &amp; Data Deletion</span>
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               {isProtectedDemoAccount
@@ -263,17 +315,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             disabled={isProtectedDemoAccount}
             onClick={() => {
               setDeleteError('');
+              setDeleteConfirmText('');
               setShowDeleteConfirm(true);
             }}
             className="px-4 py-2.5 min-h-[44px] bg-red-600 hover:bg-red-700 disabled:opacity-45 disabled:cursor-not-allowed text-white rounded-xl text-xs font-bold transition-colors flex items-center justify-center gap-1.5 shrink-0"
           >
             <Trash2 className="w-3.5 h-3.5" />
-            <span>Delete Account</span>
+            <span>Delete My Account &amp; Data Permanently</span>
           </button>
         </section>
       )}
 
-      {/* Permanent Account Deletion Confirmation Modal */}
+      {/* Permanent Account Deletion 2-Step Confirmation Modal */}
       {showDeleteConfirm && currentUser && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 animate-in fade-in">
           <div className="w-full max-w-sm bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 shadow-2xl space-y-4">
@@ -284,7 +337,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
                 <div>
                   <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                    Delete Account Permanently?
+                    Delete My Account &amp; Data Permanently?
                   </h3>
                   <p className="text-[11px] text-slate-500 font-mono">
                     {currentUser.fullName} · {currentUser.contactNumber}
@@ -301,8 +354,22 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
 
             <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-              This will permanently remove your profile, points, and phone login index from JIT GROUP and sign you out immediately. This action cannot be undone.
+              This will permanently remove your profile, points, and phone login index from JIT GROUP and sign you out immediately. You can register fresh again anytime in the future.
             </p>
+
+            <div className="space-y-1.5">
+              <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                Type <span className="font-mono text-red-600 dark:text-red-400">DELETE</span> to confirm
+              </label>
+              <input
+                type="text"
+                value={deleteConfirmText}
+                onChange={(e) => setDeleteConfirmText(e.target.value)}
+                placeholder="Type DELETE to confirm"
+                autoComplete="off"
+                className="w-full px-3 py-2 text-xs font-mono bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl focus:outline-none focus:ring-2 focus:ring-red-500 text-slate-900 dark:text-white"
+              />
+            </div>
 
             {deleteError && (
               <p className="text-xs text-red-600 dark:text-red-400 font-semibold">
@@ -321,9 +388,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </button>
               <button
                 type="button"
-                disabled={deletingAccount}
+                disabled={deletingAccount || deleteConfirmText.trim().toUpperCase() !== 'DELETE'}
                 onClick={handleConfirmDeleteAccount}
-                className="flex-1 py-2.5 bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold transition-colors"
+                className="flex-1 py-2.5 bg-red-600 hover:bg-red-700 disabled:opacity-45 disabled:cursor-not-allowed text-white rounded-xl text-xs font-bold transition-colors"
               >
                 {deletingAccount ? 'Deleting...' : 'Delete Permanently'}
               </button>
@@ -331,6 +398,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         </div>
       )}
+
+      <PrivacyPolicyModal
+        isOpen={showPrivacyModal}
+        onClose={() => setShowPrivacyModal(false)}
+      />
     </div>
   );
 };

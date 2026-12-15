@@ -299,5 +299,15 @@ service cloud.firestore {
         allow delete: if isValidDocId(mediaId) && isValidExistingDoc(chunkId);
       }
     }
+
+    // 19. User-Generated Content Moderation Reports (/moderation_reports)
+    match /moderation_reports/{reportId} {
+      allow get: if isValidDocId(reportId);
+      allow list: if isBoundedQuery();
+      allow create: if isValidDocWrite(reportId) &&
+        incoming().reason in ['Spam', 'Harassment', 'Inappropriate Content'];
+      allow update: if isValidDocWrite(reportId);
+      allow delete: if isValidExistingDoc(reportId);
+    }
   }
 }

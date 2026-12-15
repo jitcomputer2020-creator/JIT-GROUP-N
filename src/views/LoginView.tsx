@@ -17,6 +17,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { PrivacyPolicyModal } from '../components/compliance/PrivacyPolicyView';
 
 interface LoginViewProps {
   onNavigate: (tab: NavTab) => void;
@@ -28,6 +29,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onNavigate }) => {
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const [profileToRemove, setProfileToRemove] = useState<UserProfile | null>(null);
+  const [showPrivacyModal, setShowPrivacyModal] = useState(false);
 
   const savedUserProfiles = useMemo(
     () => registeredProfiles.filter((p) => !BUILT_IN_DEMO_PROFILE_IDS.has(p.id)),
@@ -222,6 +224,23 @@ export const LoginView: React.FC<LoginViewProps> = ({ onNavigate }) => {
             <p>
               Profiles are synchronized across all browsers and devices. Logging in updates your last active date and resets the 180-day inactivity countdown. Accounts inactive for 180 consecutive days are automatically cleared.
             </p>
+            <div className="pt-1.5 flex items-center justify-between gap-2 border-t border-slate-200/70 dark:border-slate-700/60">
+              <button
+                type="button"
+                onClick={() => setShowPrivacyModal(true)}
+                className="text-[11px] font-bold text-blue-600 dark:text-blue-400 hover:underline"
+              >
+                Privacy Policy &amp; Terms
+              </button>
+              <a
+                href="/privacy-policy"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-[10px] font-semibold text-slate-500 hover:text-slate-700 dark:hover:text-slate-300 underline"
+              >
+                /privacy-policy
+              </a>
+            </div>
           </div>
         </div>
       </div>
@@ -279,6 +298,11 @@ export const LoginView: React.FC<LoginViewProps> = ({ onNavigate }) => {
           </div>
         </div>
       )}
+
+      <PrivacyPolicyModal
+        isOpen={showPrivacyModal}
+        onClose={() => setShowPrivacyModal(false)}
+      />
     </div>
   );
 };

@@ -52,7 +52,11 @@ import {
   Sparkles,
   Bot,
   Trash2,
+  Flag,
+  Ban,
 } from 'lucide-react';
+import { useBlockedUsers } from '../services/moderationService';
+import { ModerationActionModal, ModerationTarget } from '../components/compliance/ModerationActionModal';
 
 interface MessagesViewProps {
   onNavigate: (tab: NavTab) => void;
@@ -167,6 +171,9 @@ export const MessagesView: React.FC<MessagesViewProps> = ({ onNavigate }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [sendingMessage, setSendingMessage] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
+  const [showChatHeaderMenu, setShowChatHeaderMenu] = useState(false);
+  const [moderationTarget, setModerationTarget] = useState<ModerationTarget | null>(null);
+  const blockedUserIds = useBlockedUsers(currentUser?.id);
 
   // Modals: New DM & New Group
   const [isNewDmOpen, setIsNewDmOpen] = useState(false);
@@ -474,17 +481,23 @@ export const MessagesView: React.FC<MessagesViewProps> = ({ onNavigate }) => {
     }
     const byId = new Map<string, Message>();
     for (const lm of localMessages) {
-      if (lm.conversationId === activeConv.id || lm.chatId === activeConv.id) {
+      if (
+        (lm.conversationId === activeConv.id || lm.chatId === activeConv.id) &&
+        !blockedUserIds.includes(lm.senderId)
+      ) {
         byId.set(lm.id, lm);
       }
     }
     for (const cm of cloudMessages) {
-      if (cm.conversationId === activeConv.id || cm.chatId === activeConv.id) {
+      if (
+        (cm.conversationId === activeConv.id || cm.chatId === activeConv.id) &&
+        !blockedUserIds.includes(cm.senderId)
+      ) {
         byId.set(cm.id, cm);
       }
     }
     return sortMessagesChronologically(Array.from(byId.values()));
-  }, [activeConv, cloudMessages, localMessages, aiMessages]);
+  }, [activeConv, cloudMessages, localMessages, aiMessages, blockedUserIds]);
 
   const activeTypingNames = useMemo(
     () =>
@@ -1036,9 +1049,13 @@ export const MessagesView: React.FC<MessagesViewProps> = ({ onNavigate }) => {
     );
   }
 
-  const filteredConversations = conversations.filter((c) =>
-    (c.name || '').toLowerCase().includes(searchQuery.toLowerCase())
-  );
+  const filteredConversations = conversations.filter((c) => {
+    if (c.type === 'direct') {
+      const otherId = (c.participantIds || []).find((pid) => pid !== currentUser.id);
+      if (otherId && blockedUserIds.includes(otherId)) return false;
+    }
+    return (c.name || '').toLowerCase().includes(searchQuery.toLowerCase());
+  });
 
   return (
     <div className="relative w-full flex-1 min-w-0 box-border bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl sm:rounded-3xl shadow-sm overflow-hidden h-[calc(100dvh-132px)] sm:h-[calc(100vh-136px)] min-h-[460px] flex flex-col md:grid md:grid-cols-[300px_1fr]">
@@ -1431,9 +1448,64 @@ export const MessagesView: React.FC<MessagesViewProps> = ({ onNavigate }) => {
                   >
                     <Video className="w-4 h-4" />
                   </button>
-                  <button className="p-2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors">
-                    <MoreVertical className="w-4 h-4" />
-                  </button>
+                  <div className="relative">
+                    <button
+                      type="button"
+                      onClick={() => setShowChatHeaderMenu((prev) => !prev)}
+                      className="p-2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                      aria-label="Chat safety options"
+                    >
+                      <MoreVertical className="w-4 h-4" />
+                    </button>
+                    {showChatHeaderMenu && (
+                      <div className="absolute right-0 top-10 z-30 w-44 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-xl py-1.5 text-xs">
+                        {(() => {
+                          const targetPeerId =
+                            (activeConv.participantIds || []).find((pid) => pid !== currentUser.id) ||
+                            activeConv.id;
+                          const targetPeerName = activeConv.name || 'JIT Member';
+                          return (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setShowChatHeaderMenu(false);
+                                  setModerationTarget({
+                                    targetType: 'chat',
+                                    targetId: activeConv.id,
+                                    reportedUserId: targetPeerId,
+                                    reportedUserName: targetPeerName,
+                                    initialMode: 'report',
+                                  });
+                                }}
+                                className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-amber-50 dark:hover:bg-amber-950/40 text-amber-600 dark:text-amber-400"
+                              >
+                                <Flag className="w-3.5 h-3.5" />
+                                <span>Report User</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setShowChatHeaderMenu(false);
+                                  setModerationTarget({
+                                    targetType: 'chat',
+                                    targetId: activeConv.id,
+                                    reportedUserId: targetPeerId,
+                                    reportedUserName: targetPeerName,
+                                    initialMode: 'block',
+                                  });
+                                }}
+                                className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-red-50 dark:hover:bg-red-950/40 text-red-600 dark:text-red-400"
+                              >
+                                <Ban className="w-3.5 h-3.5" />
+                                <span>Block User</span>
+                              </button>
+                            </>
+                          );
+                        })()}
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
             </div>
@@ -1743,6 +1815,17 @@ export const MessagesView: React.FC<MessagesViewProps> = ({ onNavigate }) => {
           </div>
         </div>
       )}
+
+      <ModerationActionModal
+        target={moderationTarget}
+        currentUserId={currentUser?.id || ''}
+        currentUserName={currentUser?.fullName || 'JIT Member'}
+        onClose={() => setModerationTarget(null)}
+        onUserBlocked={() => {
+          setActiveConvId('');
+          setMobileThreadOpen(false);
+        }}
+      />
     </div>
   );
 };
