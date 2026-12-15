@@ -21,9 +21,14 @@ import {
   X,
   ShieldCheck,
   ExternalLink,
+  Activity,
 } from 'lucide-react';
 import { PrivacyPolicyModal } from '../components/compliance/PrivacyPolicyView';
 import { PwaInstallButton } from '../components/compliance/PwaInstallControl';
+import {
+  AdminDiagnosticGateModal,
+  SystemHealthCheckModal,
+} from '../components/compliance/SystemHealthCheckModal';
 import { clearLocalModerationForUser } from '../services/moderationService';
 
 interface SettingsViewProps {
@@ -47,6 +52,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [deletingAccount, setDeletingAccount] = useState(false);
   const [deleteError, setDeleteError] = useState('');
   const [showPrivacyModal, setShowPrivacyModal] = useState(false);
+  const [showAdminDiagGate, setShowAdminDiagGate] = useState(false);
+  const [verifiedDiagAdminId, setVerifiedDiagAdminId] = useState<string | null>(null);
+  const [showHealthCheckModal, setShowHealthCheckModal] = useState(false);
 
   const isProtectedDemoAccount = currentUser
     ? BUILT_IN_DEMO_PROFILE_IDS.has(currentUser.id)
@@ -295,6 +303,36 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
       </section>
 
+      {/* 5c. 1-Click System & Game Health Check */}
+      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-5 sm:p-6 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="flex items-start gap-3">
+          <div className="p-2.5 rounded-2xl bg-blue-50 dark:bg-blue-950/50 text-blue-600 dark:text-blue-400 shrink-0">
+            <Activity className="w-5 h-5" />
+          </div>
+          <div className="space-y-1">
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+              System &amp; Game Diagnostics
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Verify live Firebase sync, all 6 multiplayer games, voice readiness, and Play Store / APK compliance in ~3 seconds with zero changes to your account.
+            </p>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => {
+            setVerifiedDiagAdminId(null);
+            setShowHealthCheckModal(false);
+            setShowAdminDiagGate(true);
+          }}
+          className="px-4 py-2.5 min-h-[44px] bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold transition-colors inline-flex items-center justify-center gap-1.5 shrink-0 shadow-sm"
+        >
+          <Activity className="w-3.5 h-3.5" />
+          <span>Run 1-Click System &amp; Game Check</span>
+        </button>
+      </section>
+
       {/* 6. Permanent Account Deletion */}
       {currentUser && (
         <section className="bg-white dark:bg-slate-900 border border-red-200/80 dark:border-red-900/50 rounded-3xl p-5 sm:p-6 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -402,6 +440,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       <PrivacyPolicyModal
         isOpen={showPrivacyModal}
         onClose={() => setShowPrivacyModal(false)}
+      />
+
+      <AdminDiagnosticGateModal
+        isOpen={showAdminDiagGate}
+        onClose={() => setShowAdminDiagGate(false)}
+        onVerified={(adminId) => {
+          setShowAdminDiagGate(false);
+          setVerifiedDiagAdminId(adminId);
+          setShowHealthCheckModal(true);
+        }}
+      />
+
+      <SystemHealthCheckModal
+        isOpen={showHealthCheckModal}
+        onClose={() => {
+          setShowHealthCheckModal(false);
+          setVerifiedDiagAdminId(null);
+        }}
+        currentUser={currentUser}
+        hasDeleteAccountHandler={typeof deleteOwnAccount === 'function'}
+        authorizedAdminId={verifiedDiagAdminId}
       />
     </div>
   );
