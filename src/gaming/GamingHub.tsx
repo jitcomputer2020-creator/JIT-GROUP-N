@@ -540,7 +540,8 @@ export const GamingHub: React.FC<GamingHubProps> = () => {
   // ============================================================================
   if (activeRoomCode && room) {
     const meta = getCatalogMeta(room.gameId);
-    const waitingForFriend = room.status === 'waiting' && room.seats.length < 2;
+    const waitingForFriend =
+      room.status === 'waiting' && room.phase !== 'playing' && room.seats.length < 2;
     const latestReaction = room.reactions?.[room.reactions.length - 1];
     const isViewportLockedArena =
       (room.gameId === 'tank_battle' || room.gameId === 'racing') && !waitingForFriend;

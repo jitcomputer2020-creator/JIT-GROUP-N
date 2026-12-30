@@ -3,15 +3,19 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  *
- * Carrom Arena — 340x340 Wood-Frame Elastic Physics Synced via `game_rooms/{roomCode}`
- * - Slide striker along baseline, drag-to-aim slingshot or quick Strike button
- * - Commits pocketed coins, Queen cover rule & scores atomically via `commitCarromShotResult`
+ * Carrom Arena — 340x340 Wood-Frame Elastic Physics with True Real-Time Sync
+ * - Canonical coordinates: P1 (Host) baseline y=282, P2 (Guest/Bot) baseline y=58
+ * - Automatically rotates P2's canvas view & pointer input 180° so BOTH players shoot upward
+ * - Throttles live striker sliding & drag-to-aim previews (90ms) via `syncLivePreview`
+ * - Broadcasts exact shot parameters (`lastShot`) so BOTH clients animate the exact same shot
+ * - Active shooter commits settled boardState & `shotId` atomically via `commitCarromShotResult`
  */
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Crosshair, Trophy } from 'lucide-react';
 import { soundFx } from '../../utils/soundFx';
-import { GameRoomDoc, GamingActor } from '../types';
+import { CarromShotBroadcast, GameRoomDoc, GamingActor } from '../types';
+import { broadcastCarromShot, syncLivePreview } from '../roomService';
 import { commitCarromShotResult } from '../turnLogic';
 
 interface CarromCoin {
@@ -45,6 +49,9 @@ interface CarromArenaProps {
 }
 
 const BOARD_SIZE = 340;
+const P1_BASELINE_Y = 282;
+const P2_BASELINE_Y = 58;
+const PREVIEW_THROTTLE_MS = 90;
 const POCKETS = [
   { x: 22, y: 22 },
   { x: 318, y: 22 },
@@ -62,18 +69,49 @@ export const CarromArena: React.FC<CarromArenaProps> = ({
   const bs = room.boardState || {};
   const coins: CarromCoin[] = Array.isArray(bs.coins) ? bs.coins : [];
   const log: string[] = Array.isArray(bs.log) ? bs.log : [];
-  const activeSeat = room.seats[room.currentTurnIndex];
+  const roomPhase = room.phase || (room.status === 'playing' ? 'playing' : 'waiting');
+  const activeSeat = room.seats.find((s) => s.uid === room.currentTurnUid) || room.seats[room.currentTurnIndex];
 
-  const [strikerX, setStrikerX] = useState(170);
-  const [aimTarget, setAimTarget] = useState<{ x: number; y: number } | null>(null);
+  const mySeatIdx = Math.max(0, room.seats.findIndex((s) => s.uid === actor.uid));
+  const isFlippedView = mySeatIdx === 1; // P2 sees board rotated 180° so their baseline is always at bottom
+  const myBaselineY = isFlippedView ? P2_BASELINE_Y : P1_BASELINE_Y;
+  const activeIsP2 = activeSeat ? room.seats.findIndex((s) => s.uid === activeSeat.uid) === 1 : false;
+  const activeBaselineY = activeIsP2 ? P2_BASELINE_Y : P1_BASELINE_Y;
+
+  // Slider operates in the local player's screen coordinate (left 72 -> right 268)
+  const [sliderViewX, setSliderViewX] = useState(170);
+  const [aimTargetCanonical, setAimTargetCanonical] = useState<{ x: number; y: number } | null>(null);
   const [isSimulating, setIsSimulating] = useState(false);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const simBodiesRef = useRef<SimBody[] | null>(null);
   const rafRef = useRef<number | null>(null);
+  const remoteLerpRafRef = useRef<number | null>(null);
   const dragStartRef = useRef<{ x: number; y: number } | null>(null);
+  const lastPreviewSentAtRef = useRef<number>(0);
+  const lastAnimatedShotIdRef = useRef<string>(room.lastShot?.shotId || '');
+  const isSimulatingRef = useRef(false);
+  const coinsRef = useRef<CarromCoin[]>(coins);
+  coinsRef.current = coins;
 
-  const strikerY = 282;
+  // Smoothed remote striker state (canonical coordinates)
+  const remoteStrikerDisplayRef = useRef<{
+    x: number;
+    y: number;
+    aimX: number | null;
+    aimY: number | null;
+  }>({
+    x: 170,
+    y: activeBaselineY,
+    aimX: null,
+    aimY: null,
+  });
+
+  const canShoot =
+    isMyTurn && room.status === 'playing' && roomPhase === 'playing' && !isSimulating;
+
+  // Canonical X for local player's striker
+  const myStrikerCanonicalX = isFlippedView ? BOARD_SIZE - sliderViewX : sliderViewX;
 
   const finishReportedRef = useRef(false);
   useEffect(() => {
@@ -96,266 +134,486 @@ export const CarromArena: React.FC<CarromArenaProps> = ({
   useEffect(() => {
     return () => {
       if (rafRef.current) cancelAnimationFrame(rafRef.current);
+      if (remoteLerpRafRef.current) cancelAnimationFrame(remoteLerpRafRef.current);
     };
   }, []);
 
-  // Draw Carrom Board cleanly whenever coins/striker/aim change
+  // Reset local aim & striker preview when turn flips cleanly
   useEffect(() => {
-    if (isSimulating) return;
+    dragStartRef.current = null;
+    setAimTargetCanonical(null);
+    setSliderViewX(170);
+    remoteStrikerDisplayRef.current = {
+      x: 170,
+      y: activeBaselineY,
+      aimX: null,
+      aimY: null,
+    };
+  }, [room.currentTurnUid, room.turnNumber, activeBaselineY]);
+
+  // Throttled live preview publisher (80–120ms)
+  const publishLivePreview = useCallback(
+    (
+      canonicalX: number,
+      aim: { x: number; y: number } | null,
+      isDragging: boolean,
+      force = false
+    ) => {
+      if (!canShoot) return;
+      const nowMs = Date.now();
+      if (!force && nowMs - lastPreviewSentAtRef.current < PREVIEW_THROTTLE_MS) return;
+      lastPreviewSentAtRef.current = nowMs;
+      const dx = aim ? canonicalX - aim.x : 0;
+      const dy = aim ? myBaselineY - aim.y : 0;
+      const dist = aim ? Math.hypot(dx, dy) : 0;
+      const angle = dist > 4 ? Math.atan2(dy, dx) : null;
+      const power = dist > 4 ? Math.min(18, Math.max(0, dist * 0.22)) : 0;
+
+      void syncLivePreview({
+        roomCode: room.roomCode,
+        uid: actor.uid,
+        liveInput: {
+          uid: actor.uid,
+          strikerX: Number(canonicalX.toFixed(1)),
+          strikerY: myBaselineY,
+          aimX: aim ? Number(aim.x.toFixed(1)) : null,
+          aimY: aim ? Number(aim.y.toFixed(1)) : null,
+          angle: angle !== null ? Number(angle.toFixed(3)) : null,
+          power: Number(power.toFixed(2)),
+          isDragging,
+          updatedAt: nowMs,
+        },
+        livePosition: {
+          x: Number(canonicalX.toFixed(1)),
+          y: myBaselineY,
+          angle: angle !== null ? Number(angle.toFixed(3)) : undefined,
+          updatedAt: nowMs,
+        },
+      });
+    },
+    [canShoot, myBaselineY, room.roomCode, actor.uid]
+  );
+
+  // Core deterministic elastic physics simulator (runs identically on BOTH clients!)
+  const runDeterministicShotAnimation = useCallback(
+    (shot: CarromShotBroadcast, startingCoins: CarromCoin[], isShooter: boolean) => {
+      if (rafRef.current) cancelAnimationFrame(rafRef.current);
+      soundFx.playMove();
+      isSimulatingRef.current = true;
+      setIsSimulating(true);
+      setAimTargetCanonical(null);
+
+      const bodies: SimBody[] = [
+        ...startingCoins.map((c) => ({ ...c, vx: 0, vy: 0 })),
+        {
+          id: 'striker',
+          x: shot.strikerX,
+          y: shot.strikerY,
+          vx: shot.vx,
+          vy: shot.vy,
+          r: 12,
+          type: 'striker' as const,
+          pocketed: false,
+        },
+      ];
+      simBodiesRef.current = bodies;
+
+      const alreadyPocketedIds = new Set(startingCoins.filter((c) => c.pocketed).map((c) => c.id));
+      let frameCount = 0;
+
+      const stepPhysics = () => {
+        frameCount += 1;
+        const subSteps = 3;
+        const list = simBodiesRef.current || [];
+
+        for (let s = 0; s < subSteps; s++) {
+          list.forEach((b) => {
+            if (b.pocketed) return;
+            b.x += b.vx / subSteps;
+            b.y += b.vy / subSteps;
+
+            // Wall bounce (keep inside wood rim 14..326)
+            const minBound = 14 + b.r;
+            const maxBound = BOARD_SIZE - 14 - b.r;
+            if (b.x < minBound) {
+              b.x = minBound;
+              b.vx = Math.abs(b.vx) * 0.85;
+            } else if (b.x > maxBound) {
+              b.x = maxBound;
+              b.vx = -Math.abs(b.vx) * 0.85;
+            }
+            if (b.y < minBound) {
+              b.y = minBound;
+              b.vy = Math.abs(b.vy) * 0.85;
+            } else if (b.y > maxBound) {
+              b.y = maxBound;
+              b.vy = -Math.abs(b.vy) * 0.85;
+            }
+
+            // Pocket detection
+            for (const p of POCKETS) {
+              if (Math.hypot(b.x - p.x, b.y - p.y) <= 16) {
+                b.pocketed = true;
+                b.vx = 0;
+                b.vy = 0;
+                soundFx.playCapture();
+                break;
+              }
+            }
+          });
+
+          // Pairwise elastic collisions
+          for (let i = 0; i < list.length; i++) {
+            const a = list[i];
+            if (a.pocketed) continue;
+            for (let j = i + 1; j < list.length; j++) {
+              const b = list[j];
+              if (b.pocketed) continue;
+              const dx = b.x - a.x;
+              const dy = b.y - a.y;
+              const dist = Math.hypot(dx, dy);
+              const minDist = a.r + b.r;
+              if (dist > 0 && dist < minDist) {
+                const nx = dx / dist;
+                const ny = dy / dist;
+                const overlap = (minDist - dist) * 0.52;
+                a.x -= nx * overlap;
+                a.y -= ny * overlap;
+                b.x += nx * overlap;
+                b.y += ny * overlap;
+
+                const dvx = a.vx - b.vx;
+                const dvy = a.vy - b.vy;
+                const dot = dvx * nx + dvy * ny;
+                if (dot > 0) {
+                  const restitution = 0.9;
+                  const imp = dot * restitution;
+                  a.vx -= imp * nx;
+                  a.vy -= imp * ny;
+                  b.vx += imp * nx;
+                  b.vy += imp * ny;
+                }
+              }
+            }
+          }
+        }
+
+        // Friction damping
+        let maxSpeed = 0;
+        list.forEach((b) => {
+          if (b.pocketed) return;
+          b.vx *= 0.976;
+          b.vy *= 0.976;
+          if (Math.hypot(b.vx, b.vy) < 0.08) {
+            b.vx = 0;
+            b.vy = 0;
+          }
+          maxSpeed = Math.max(maxSpeed, Math.hypot(b.vx, b.vy));
+        });
+
+        const canvas = canvasRef.current;
+        const ctx = canvas?.getContext('2d');
+        if (ctx) {
+          const strikerBody = list.find((b) => b.id === 'striker');
+          const coinList = list.filter((b) => b.type !== 'striker') as CarromCoin[];
+          drawBoard(
+            ctx,
+            coinList,
+            {
+              x: strikerBody?.x ?? shot.strikerX,
+              y: strikerBody?.y ?? shot.strikerY,
+              r: 12,
+              visible: Boolean(strikerBody && !strikerBody.pocketed),
+              color: isShooter ? '#06B6D4' : '#F59E0B',
+            },
+            null,
+            false,
+            isFlippedView
+          );
+        }
+
+        if (maxSpeed > 0.08 && frameCount < 240) {
+          rafRef.current = requestAnimationFrame(stepPhysics);
+        } else {
+          isSimulatingRef.current = false;
+          setIsSimulating(false);
+          if (isShooter) {
+            const strikerBody = list.find((b) => b.id === 'striker');
+            const foul = Boolean(strikerBody?.pocketed);
+            const nextCoins = list
+              .filter((b) => b.type !== 'striker')
+              .map((b) => ({
+                id: b.id,
+                x: Number(b.x.toFixed(1)),
+                y: Number(b.y.toFixed(1)),
+                vx: 0,
+                vy: 0,
+                r: b.r,
+                type: b.type as 'white' | 'black' | 'queen',
+                pocketed: b.pocketed,
+              }));
+
+            let pointsAdded = 0;
+            let pocketedCount = 0;
+            let queenPocketedNow = false;
+            nextCoins.forEach((c) => {
+              if (c.pocketed && !alreadyPocketedIds.has(c.id)) {
+                if (c.type === 'queen') {
+                  queenPocketedNow = true;
+                } else {
+                  pocketedCount += 1;
+                  pointsAdded += 10;
+                }
+              }
+            });
+
+            const actionLog = foul
+              ? `${actor.name} committed a striker foul (-5 pts).`
+              : pocketedCount > 0 || queenPocketedNow
+              ? `${actor.name} pocketed ${pocketedCount + (queenPocketedNow ? 1 : 0)} coin(s) (+${pointsAdded} pts)!`
+              : `${actor.name} shot — turn passes.`;
+
+            void commitCarromShotResult({
+              roomCode: room.roomCode,
+              actorUid: actor.uid,
+              shotId: shot.shotId,
+              nextCoins,
+              pointsAdded,
+              pocketedThisShot: pocketedCount,
+              queenPocketedNow,
+              foul,
+              actionLog,
+            });
+          }
+        }
+      };
+
+      rafRef.current = requestAnimationFrame(stepPhysics);
+    },
+    [actor.name, actor.uid, isFlippedView, room.roomCode]
+  );
+
+  // Trigger opponent's exact shot animation whenever a fresh `lastShot` arrives via onSnapshot
+  useEffect(() => {
+    const incomingShot = room.lastShot;
+    if (!incomingShot?.shotId) return;
+    if (incomingShot.shotId === lastAnimatedShotIdRef.current) return;
+    if (incomingShot.shooterUid === actor.uid) return;
+    if (Date.now() - (incomingShot.createdAt || 0) > 6000) return;
+
+    lastAnimatedShotIdRef.current = incomingShot.shotId;
+    runDeterministicShotAnimation(incomingShot, coinsRef.current, false);
+  }, [room.lastShot, actor.uid, runDeterministicShotAnimation]);
+
+  // Smooth 60fps remote striker & aim arrow interpolation when watching opponent
+  useEffect(() => {
+    if (isSimulating || isMyTurn || room.status !== 'playing') {
+      if (remoteLerpRafRef.current) cancelAnimationFrame(remoteLerpRafRef.current);
+      return;
+    }
+
+    const activeUid = activeSeat?.uid || room.currentTurnUid || '';
+    const liveInput = room.liveInput?.uid === activeUid ? room.liveInput : null;
+    const livePos = activeUid ? room.livePositions?.[activeUid] : undefined;
+    const targetX = Number.isFinite(liveInput?.strikerX)
+      ? Number(liveInput!.strikerX)
+      : Number.isFinite(livePos?.x)
+      ? Number(livePos!.x)
+      : 170;
+    const targetY = Number.isFinite(liveInput?.strikerY) ? Number(liveInput!.strikerY) : activeBaselineY;
+    const targetAim =
+      liveInput?.isDragging &&
+      Number.isFinite(liveInput.aimX) &&
+      Number.isFinite(liveInput.aimY)
+        ? { x: Number(liveInput.aimX), y: Number(liveInput.aimY) }
+        : null;
+
+    let stopped = false;
+    const animateRemote = () => {
+      if (stopped || isSimulatingRef.current) return;
+      const cur = remoteStrikerDisplayRef.current;
+      cur.x += (targetX - cur.x) * 0.35;
+      cur.y += (targetY - cur.y) * 0.35;
+      cur.aimX = targetAim ? targetAim.x : null;
+      cur.aimY = targetAim ? targetAim.y : null;
+
+      const canvas = canvasRef.current;
+      const ctx = canvas?.getContext('2d');
+      if (ctx) {
+        drawBoard(
+          ctx,
+          coinsRef.current,
+          { x: cur.x, y: cur.y, r: 12, visible: true, color: '#F59E0B' },
+          cur.aimX !== null && cur.aimY !== null ? { x: cur.aimX, y: cur.aimY } : null,
+          Boolean(targetAim),
+          isFlippedView
+        );
+      }
+      if (Math.abs(targetX - cur.x) > 0.3 || Math.abs(targetY - cur.y) > 0.3) {
+        remoteLerpRafRef.current = requestAnimationFrame(animateRemote);
+      }
+    };
+
+    remoteLerpRafRef.current = requestAnimationFrame(animateRemote);
+    return () => {
+      stopped = true;
+      if (remoteLerpRafRef.current) cancelAnimationFrame(remoteLerpRafRef.current);
+    };
+  }, [
+    room.liveInput,
+    room.livePositions,
+    room.currentTurnUid,
+    room.status,
+    activeSeat?.uid,
+    activeBaselineY,
+    isMyTurn,
+    isSimulating,
+    isFlippedView,
+    coins,
+  ]);
+
+  // Draw Carrom Board cleanly when local player owns turn
+  useEffect(() => {
+    if (isSimulating || !isMyTurn) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    drawBoard(ctx, coins, { x: strikerX, y: strikerY, r: 12, visible: true }, aimTarget, isMyTurn);
-  }, [coins, strikerX, aimTarget, isMyTurn, isSimulating]);
+    drawBoard(
+      ctx,
+      coins,
+      { x: myStrikerCanonicalX, y: myBaselineY, r: 12, visible: true, color: '#06B6D4' },
+      aimTargetCanonical,
+      canShoot,
+      isFlippedView
+    );
+  }, [coins, myStrikerCanonicalX, myBaselineY, aimTargetCanonical, canShoot, isMyTurn, isSimulating, isFlippedView]);
 
-  const launchShot = (vx: number, vy: number) => {
-    if (!isMyTurn || isSimulating || room.status !== 'playing') return;
-    soundFx.playMove();
-    setIsSimulating(true);
-    setAimTarget(null);
-
-    const bodies: SimBody[] = [
-      ...coins.map((c) => ({ ...c, vx: 0, vy: 0 })),
-      { id: 'striker', x: strikerX, y: strikerY, vx, vy, r: 12, type: 'striker' as const, pocketed: false },
-    ];
-    simBodiesRef.current = bodies;
-
-    const alreadyPocketedIds = new Set(coins.filter((c) => c.pocketed).map((c) => c.id));
-    let frameCount = 0;
-
-    const stepPhysics = () => {
-      frameCount += 1;
-      const subSteps = 3;
-      const list = simBodiesRef.current || [];
-
-      for (let s = 0; s < subSteps; s++) {
-        list.forEach((b) => {
-          if (b.pocketed) return;
-          b.x += b.vx / subSteps;
-          b.y += b.vy / subSteps;
-
-          // Wall bounce (keep inside wood rim 14..326)
-          const minBound = 14 + b.r;
-          const maxBound = BOARD_SIZE - 14 - b.r;
-          if (b.x < minBound) {
-            b.x = minBound;
-            b.vx = Math.abs(b.vx) * 0.85;
-          } else if (b.x > maxBound) {
-            b.x = maxBound;
-            b.vx = -Math.abs(b.vx) * 0.85;
-          }
-          if (b.y < minBound) {
-            b.y = minBound;
-            b.vy = Math.abs(b.vy) * 0.85;
-          } else if (b.y > maxBound) {
-            b.y = maxBound;
-            b.vy = -Math.abs(b.vy) * 0.85;
-          }
-
-          // Pocket detection
-          for (const p of POCKETS) {
-            if (Math.hypot(b.x - p.x, b.y - p.y) <= 16) {
-              b.pocketed = true;
-              b.vx = 0;
-              b.vy = 0;
-              soundFx.playCapture();
-              break;
-            }
-          }
-        });
-
-        // Pairwise elastic collisions
-        for (let i = 0; i < list.length; i++) {
-          const a = list[i];
-          if (a.pocketed) continue;
-          for (let j = i + 1; j < list.length; j++) {
-            const b = list[j];
-            if (b.pocketed) continue;
-            const dx = b.x - a.x;
-            const dy = b.y - a.y;
-            const dist = Math.hypot(dx, dy);
-            const minDist = a.r + b.r;
-            if (dist > 0 && dist < minDist) {
-              const nx = dx / dist;
-              const ny = dy / dist;
-              const overlap = (minDist - dist) * 0.52;
-              a.x -= nx * overlap;
-              a.y -= ny * overlap;
-              b.x += nx * overlap;
-              b.y += ny * overlap;
-
-              const dvx = a.vx - b.vx;
-              const dvy = a.vy - b.vy;
-              const dot = dvx * nx + dvy * ny;
-              if (dot > 0) {
-                const restitution = 0.9;
-                const imp = dot * restitution;
-                a.vx -= imp * nx;
-                a.vy -= imp * ny;
-                b.vx += imp * nx;
-                b.vy += imp * ny;
-              }
-            }
-          }
-        }
-      }
-
-      // Friction damping
-      let maxSpeed = 0;
-      list.forEach((b) => {
-        if (b.pocketed) return;
-        b.vx *= 0.976;
-        b.vy *= 0.976;
-        if (Math.hypot(b.vx, b.vy) < 0.08) {
-          b.vx = 0;
-          b.vy = 0;
-        }
-        maxSpeed = Math.max(maxSpeed, Math.hypot(b.vx, b.vy));
-      });
-
-      const canvas = canvasRef.current;
-      const ctx = canvas?.getContext('2d');
-      if (ctx) {
-        const strikerBody = list.find((b) => b.id === 'striker');
-        const coinList = list.filter((b) => b.type !== 'striker') as CarromCoin[];
-        drawBoard(
-          ctx,
-          coinList,
-          {
-            x: strikerBody?.x ?? strikerX,
-            y: strikerBody?.y ?? strikerY,
-            r: 12,
-            visible: Boolean(strikerBody && !strikerBody.pocketed),
-          },
-          null,
-          false
-        );
-      }
-
-      if (maxSpeed > 0.08 && frameCount < 240) {
-        rafRef.current = requestAnimationFrame(stepPhysics);
-      } else {
-        // Shot finished -> commit atomically to Firestore
-        const strikerBody = list.find((b) => b.id === 'striker');
-        const foul = Boolean(strikerBody?.pocketed);
-        const nextCoins = list
-          .filter((b) => b.type !== 'striker')
-          .map((b) => ({
-            id: b.id,
-            x: Number(b.x.toFixed(1)),
-            y: Number(b.y.toFixed(1)),
-            vx: 0,
-            vy: 0,
-            r: b.r,
-            type: b.type as 'white' | 'black' | 'queen',
-            pocketed: b.pocketed,
-          }));
-
-        let pointsAdded = 0;
-        let pocketedCount = 0;
-        let queenPocketedNow = false;
-        nextCoins.forEach((c) => {
-          if (c.pocketed && !alreadyPocketedIds.has(c.id)) {
-            if (c.type === 'queen') {
-              queenPocketedNow = true;
-            } else {
-              pocketedCount += 1;
-              pointsAdded += 10;
-            }
-          }
-        });
-
-        const actionLog = foul
-          ? `${actor.name} committed a striker foul (-5 pts).`
-          : pocketedCount > 0 || queenPocketedNow
-          ? `${actor.name} pocketed ${pocketedCount + (queenPocketedNow ? 1 : 0)} coin(s) (+${pointsAdded} pts)!`
-          : `${actor.name} shot — turn passes.`;
-
-        setIsSimulating(false);
-        void commitCarromShotResult({
-          roomCode: room.roomCode,
-          actorUid: actor.uid,
-          nextCoins,
-          pointsAdded,
-          pocketedThisShot: pocketedCount,
-          queenPocketedNow,
-          foul,
-          actionLog,
-        });
-      }
+  const launchShot = async (vx: number, vy: number) => {
+    if (!canShoot) return;
+    const shotId = `shot_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const power = Number(Math.hypot(vx, vy).toFixed(2));
+    const angle = Number(Math.atan2(vy, vx).toFixed(3));
+    const shot: CarromShotBroadcast = {
+      shotId,
+      shooterUid: actor.uid,
+      strikerX: Number(myStrikerCanonicalX.toFixed(1)),
+      strikerY: myBaselineY,
+      vx: Number(vx.toFixed(3)),
+      vy: Number(vy.toFixed(3)),
+      angle,
+      power,
+      createdAt: Date.now(),
     };
 
-    rafRef.current = requestAnimationFrame(stepPhysics);
+    lastAnimatedShotIdRef.current = shotId;
+    // Animate locally immediately and broadcast exact shot parameters for opponent replay
+    runDeterministicShotAnimation(shot, coinsRef.current, true);
+    void broadcastCarromShot({
+      roomCode: room.roomCode,
+      actorUid: actor.uid,
+      shot,
+    });
   };
 
-  const getBoardCoords = (clientX: number, clientY: number) => {
+  // Convert screen pointer coordinates into canonical 340×340 board coordinates
+  const getCanonicalBoardCoords = (clientX: number, clientY: number) => {
     const canvas = canvasRef.current;
-    if (!canvas) return { x: strikerX, y: strikerY };
+    if (!canvas) return { x: myStrikerCanonicalX, y: myBaselineY };
     const rect = canvas.getBoundingClientRect();
-    return {
-      x: ((clientX - rect.left) / rect.width) * BOARD_SIZE,
-      y: ((clientY - rect.top) / rect.height) * BOARD_SIZE,
-    };
+    const viewX = ((clientX - rect.left) / rect.width) * BOARD_SIZE;
+    const viewY = ((clientY - rect.top) / rect.height) * BOARD_SIZE;
+    return isFlippedView
+      ? { x: BOARD_SIZE - viewX, y: BOARD_SIZE - viewY }
+      : { x: viewX, y: viewY };
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!isMyTurn || isSimulating || room.status !== 'playing') return;
-    const pos = getBoardCoords(e.clientX, e.clientY);
+    if (!canShoot) return;
+    const pos = getCanonicalBoardCoords(e.clientX, e.clientY);
     dragStartRef.current = pos;
-    setAimTarget(pos);
+    setAimTargetCanonical(pos);
+    publishLivePreview(myStrikerCanonicalX, pos, true, true);
     e.currentTarget.setPointerCapture(e.pointerId);
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!dragStartRef.current || !isMyTurn || isSimulating) return;
-    setAimTarget(getBoardCoords(e.clientX, e.clientY));
+    if (!dragStartRef.current || !canShoot) return;
+    const pos = getCanonicalBoardCoords(e.clientX, e.clientY);
+    setAimTargetCanonical(pos);
+    publishLivePreview(myStrikerCanonicalX, pos, true, false);
   };
 
   const handlePointerUp = () => {
-    if (!dragStartRef.current || !aimTarget || !isMyTurn || isSimulating) {
+    if (!dragStartRef.current || !aimTargetCanonical || !canShoot) {
       dragStartRef.current = null;
-      setAimTarget(null);
+      setAimTargetCanonical(null);
       return;
     }
-    const dx = strikerX - aimTarget.x;
-    const dy = strikerY - aimTarget.y;
+    const dx = myStrikerCanonicalX - aimTargetCanonical.x;
+    const dy = myBaselineY - aimTargetCanonical.y;
     const pullDist = Math.hypot(dx, dy);
     dragStartRef.current = null;
     if (pullDist < 10) {
-      setAimTarget(null);
+      setAimTargetCanonical(null);
+      publishLivePreview(myStrikerCanonicalX, null, false, true);
       return;
     }
     const power = Math.min(18, Math.max(7, pullDist * 0.22));
     const vx = (dx / pullDist) * power;
     const vy = (dy / pullDist) * power;
-    launchShot(vx, vy);
+    void launchShot(vx, vy);
+  };
+
+  const handleSliderChange = (nextViewX: number) => {
+    setSliderViewX(nextViewX);
+    const nextCanonicalX = isFlippedView ? BOARD_SIZE - nextViewX : nextViewX;
+    publishLivePreview(nextCanonicalX, aimTargetCanonical, Boolean(dragStartRef.current), false);
   };
 
   const handleQuickStrike = () => {
-    if (!isMyTurn || isSimulating || room.status !== 'playing') return;
+    if (!canShoot) return;
     const targetCoin = coins.find((c) => !c.pocketed);
     if (!targetCoin) return;
-    const dx = targetCoin.x - strikerX;
-    const dy = targetCoin.y - strikerY;
+    const dx = targetCoin.x - myStrikerCanonicalX;
+    const dy = targetCoin.y - myBaselineY;
     const dist = Math.max(1, Math.hypot(dx, dy));
-    launchShot((dx / dist) * 14.5, (dy / dist) * 14.5);
+    void launchShot((dx / dist) * 14.5, (dy / dist) * 14.5);
   };
 
   const remainingCount = coins.filter((c) => !c.pocketed).length;
+  const roundNumber = Math.max(1, Number(room.roundNumber || 1));
+  const turnNumber = Math.max(1, Number(room.turnNumber || 1));
 
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 rounded-2xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700">
-        <div className="flex items-center gap-2 text-xs font-bold text-slate-900 dark:text-white">
-          <Crosshair className="w-4 h-4 text-amber-500" />
-          <span>
+        <div className="flex items-center gap-2 text-xs font-bold text-slate-900 dark:text-white flex-wrap">
+          <Crosshair className="w-4 h-4 text-amber-500 shrink-0" />
+          {room.status === 'finished' ? (
+            <span>{room.lastActionText}</span>
+          ) : roomPhase === 'animating' || isSimulating ? (
+            <span className="px-2 py-0.5 rounded-lg bg-sky-500/20 text-sky-700 dark:text-sky-300 border border-sky-400/40">
+              Shot in Motion...
+            </span>
+          ) : isMyTurn ? (
+            <span className="px-2 py-0.5 rounded-lg bg-emerald-600 text-white shadow-sm">
+              Your Turn
+            </span>
+          ) : (
+            <span className="px-2 py-0.5 rounded-lg bg-amber-500/20 text-amber-800 dark:text-amber-300 border border-amber-400/40">
+              Opponent&apos;s Turn
+            </span>
+          )}
+          <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
             {room.status === 'finished'
-              ? room.lastActionText
-              : isMyTurn
-              ? 'Your Turn · Slide striker, drag back to aim & release!'
-              : `${activeSeat?.name || 'Opponent'}'s Turn (${activeSeat?.isBot ? 'AI shooting in 1s...' : `${turnSecondsLeft}s`})`}
+              ? `Round ${roundNumber}`
+              : isMyTurn && roomPhase === 'playing'
+              ? 'Slide striker, drag back to aim & release!'
+              : `${activeSeat?.name || 'Opponent'} ${
+                  activeSeat?.isBot ? '· AI shooting...' : `· Round ${roundNumber} · Turn ${turnNumber}`
+                }`}
           </span>
         </div>
 
@@ -380,7 +638,9 @@ export const CarromArena: React.FC<CarromArenaProps> = ({
               onPointerDown={handlePointerDown}
               onPointerMove={handlePointerMove}
               onPointerUp={handlePointerUp}
-              className="w-full max-w-[340px] aspect-square rounded-2xl touch-none cursor-crosshair block"
+              className={`w-full max-w-[340px] aspect-square rounded-2xl touch-none block ${
+                canShoot ? 'cursor-crosshair' : 'cursor-not-allowed opacity-95'
+              }`}
             />
           </div>
 
@@ -389,15 +649,15 @@ export const CarromArena: React.FC<CarromArenaProps> = ({
               type="range"
               min={72}
               max={268}
-              value={strikerX}
-              disabled={!isMyTurn || isSimulating || room.status !== 'playing'}
-              onChange={(e) => setStrikerX(Number(e.target.value))}
-              className="flex-1 accent-amber-600"
+              value={sliderViewX}
+              disabled={!canShoot}
+              onChange={(e) => handleSliderChange(Number(e.target.value))}
+              className="flex-1 accent-amber-600 disabled:opacity-45"
               aria-label="Position Carrom Striker"
             />
             <button
               type="button"
-              disabled={!isMyTurn || isSimulating || room.status !== 'playing'}
+              disabled={!canShoot}
               onClick={handleQuickStrike}
               className="px-4 py-2 min-h-[40px] rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-45 text-white font-bold text-xs shrink-0 transition-colors"
             >
@@ -411,19 +671,26 @@ export const CarromArena: React.FC<CarromArenaProps> = ({
             Scoreboard · {remainingCount} Coins Left
           </p>
           <div className="space-y-2">
-            {room.seats.map((s) => (
-              <div
-                key={s.uid}
-                className="flex items-center justify-between text-xs p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700"
-              >
-                <span className="font-bold text-slate-800 dark:text-slate-100 truncate">
-                  {s.name}
-                </span>
-                <span className="font-mono font-black text-amber-600 dark:text-amber-400 tabular-nums">
-                  {room.scores?.[s.uid] || 0} pts
-                </span>
-              </div>
-            ))}
+            {room.seats.map((s) => {
+              const active = s.uid === room.currentTurnUid && room.status === 'playing';
+              return (
+                <div
+                  key={s.uid}
+                  className={`flex items-center justify-between text-xs p-2.5 rounded-xl border transition-colors ${
+                    active
+                      ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-400/70'
+                      : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700'
+                  }`}
+                >
+                  <span className="font-bold text-slate-800 dark:text-slate-100 truncate">
+                    {s.name} {s.uid === actor.uid ? '(You)' : ''}
+                  </span>
+                  <span className="font-mono font-black text-amber-600 dark:text-amber-400 tabular-nums">
+                    {room.scores?.[s.uid] || 0} pts
+                  </span>
+                </div>
+              );
+            })}
           </div>
 
           {room.status === 'finished' && (
@@ -453,11 +720,18 @@ export const CarromArena: React.FC<CarromArenaProps> = ({
 function drawBoard(
   ctx: CanvasRenderingContext2D,
   coins: CarromCoin[],
-  striker: { x: number; y: number; r: number; visible: boolean },
+  striker: { x: number; y: number; r: number; visible: boolean; color?: string },
   aimTarget: { x: number; y: number } | null,
-  isMyTurn: boolean
+  showAimLine: boolean,
+  isFlippedView: boolean
 ) {
+  ctx.save();
   ctx.clearRect(0, 0, BOARD_SIZE, BOARD_SIZE);
+
+  if (isFlippedView) {
+    ctx.translate(BOARD_SIZE, BOARD_SIZE);
+    ctx.rotate(Math.PI);
+  }
 
   // Cream playing surface
   ctx.fillStyle = '#F7E7CE';
@@ -490,7 +764,7 @@ function drawBoard(
   ctx.stroke();
 
   // Baselines (Top & Bottom)
-  [58, 282].forEach((y) => {
+  [P2_BASELINE_Y, P1_BASELINE_Y].forEach((y) => {
     ctx.strokeStyle = '#B45309';
     ctx.lineWidth = 1.5;
     ctx.beginPath();
@@ -521,13 +795,13 @@ function drawBoard(
     ctx.stroke();
   });
 
-  // Aim slingshot line
-  if (isMyTurn && aimTarget && striker.visible) {
+  // Live Aim Slingshot Line (visible on BOTH shooter's & opponent's screen!)
+  if (showAimLine && aimTarget && striker.visible) {
     const dx = striker.x - aimTarget.x;
     const dy = striker.y - aimTarget.y;
     ctx.save();
     ctx.setLineDash([4, 4]);
-    ctx.strokeStyle = '#0284C7';
+    ctx.strokeStyle = striker.color || '#0284C7';
     ctx.lineWidth = 2.5;
     ctx.beginPath();
     ctx.moveTo(striker.x, striker.y);
@@ -540,10 +814,12 @@ function drawBoard(
   if (striker.visible) {
     ctx.beginPath();
     ctx.arc(striker.x, striker.y, striker.r, 0, Math.PI * 2);
-    ctx.fillStyle = '#06B6D4';
+    ctx.fillStyle = striker.color || '#06B6D4';
     ctx.fill();
     ctx.lineWidth = 2.5;
     ctx.strokeStyle = '#0F172A';
     ctx.stroke();
   }
+
+  ctx.restore();
 }

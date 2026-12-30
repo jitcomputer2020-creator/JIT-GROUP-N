@@ -36,6 +36,8 @@ import { UserProfile } from '../types';
 import {
   BOT_UID,
   CORE_GAMING_IDS,
+  CarromLiveInput,
+  CarromShotBroadcast,
   GAMING_CATALOG,
   GameRoomDoc,
   GamingActor,
@@ -43,8 +45,10 @@ import {
   GamingGameId,
   GamingMode,
   GamingSeat,
+  LivePositionEntry,
   RacingRacerState,
   RoomChatEntry,
+  RoomPhase,
   RoomReactionEntry,
   TankLiveBullet,
   TankLiveHitEvent,
@@ -450,23 +454,39 @@ export async function createGameRoom(params: {
         }
       : undefined;
 
+  const playersList = seats.map((s) => s.uid);
+  const guestUid = seats.length >= 2 ? seats[1].uid : null;
+  const initialStatus = isBotMatch || params.mode === 'open_group' ? 'playing' : 'waiting';
+  const initialPhase: RoomPhase = initialStatus === 'playing' ? 'playing' : 'waiting';
+
   const docData: GameRoomDoc = {
     roomCode,
     gameId: params.gameId,
     mode: params.mode,
-    status: isBotMatch || params.mode === 'open_group' ? 'playing' : 'waiting',
+    status: initialStatus,
+    phase: initialPhase,
     hostUid: params.actor.uid,
+    guestUid,
+    players: playersList,
     seats,
     maxSeats,
     isOpenGroup: params.mode === 'open_group',
     isBotMatch,
     difficulty,
     currentTurnIndex: 0,
+    currentTurnUid: params.actor.uid,
+    turnNumber: 1,
+    roundNumber: 1,
+    moveSeq: 1,
     turnStartedAt: nowMs,
     diceValue: null,
     boardState: buildInitialBoardState(params.gameId),
     ...(liveTanks ? { liveTanks, liveBullets: [], liveBulletsByUid: {}, liveHitsByUid: {} } : {}),
     ...(liveRacers ? { liveRacers } : {}),
+    livePositions: {},
+    liveInput: null,
+    lastShot: null,
+    lastMove: null,
     scores,
     winnerUid: null,
     isDraw: false,
@@ -508,18 +528,34 @@ export async function joinGameRoom(
       const alreadyIdx = seats.findIndex((s) => s.uid === actor.uid);
 
       if (alreadyIdx >= 0) {
-        const nextRoom: GameRoomDoc = { ...room };
+        const nextRoom: GameRoomDoc = normalizeGameRoomDoc(room, code);
+        const rePatch: Record<string, any> = {};
+        let needsWrite = false;
+        if (nextRoom.seats.length >= 2 && (room.status === 'waiting' || room.phase === 'waiting')) {
+          rePatch.status = 'playing';
+          rePatch.phase = 'playing';
+          rePatch.guestUid = nextRoom.seats[1]?.uid || null;
+          rePatch.players = nextRoom.seats.map((s) => s.uid);
+          rePatch.currentTurnUid = nextRoom.currentTurnUid;
+          rePatch.moveSeq = Number(room.moveSeq || 1) + 1;
+          nextRoom.status = 'playing';
+          nextRoom.phase = 'playing';
+          nextRoom.moveSeq = rePatch.moveSeq;
+          needsWrite = true;
+        }
         if (room.gameId === 'tank_battle') {
           const tanks = { ...(room.liveTanks || {}) };
           if (!tanks[actor.uid]) {
             const role = alreadyIdx === 0 ? 'P1' : 'P2';
             tanks[actor.uid] = createTankSpawn(actor.uid, actor.name, role, nowMs);
             nextRoom.liveTanks = tanks;
-            safeTxUpdate(tx, ref, {
-              [`liveTanks.${actor.uid}`]: tanks[actor.uid],
-              updatedAt: nowMs,
-            });
+            rePatch[`liveTanks.${actor.uid}`] = tanks[actor.uid];
+            needsWrite = true;
           }
+        }
+        if (needsWrite) {
+          rePatch.updatedAt = nowMs;
+          safeTxUpdate(tx, ref, rePatch);
         }
         return nextRoom;
       }
@@ -542,11 +578,31 @@ export async function joinGameRoom(
       }
 
       const nextScores = { ...(room.scores || {}), [actor.uid]: 0 };
+      const hostUid = room.hostUid || seats[0]?.uid || actor.uid;
+      const guestUid = seats.length >= 2 ? seats[1].uid : null;
+      const playersList = seats.map((s) => s.uid);
+      const safeTurnIdx = Math.min(seats.length - 1, Math.max(0, Number(room.currentTurnIndex || 0)));
+      const nextTurnUid =
+        room.status === 'waiting'
+          ? seats[0]?.uid || hostUid
+          : seats[safeTurnIdx]?.uid || hostUid;
+      const nextMoveSeq = Number(room.moveSeq || 1) + 1;
+      const nextPhase: RoomPhase = 'playing';
+
       const patch: Record<string, any> = {
         seats,
+        hostUid,
+        guestUid,
+        players: playersList,
         scores: nextScores,
         status: 'playing',
+        phase: nextPhase,
         isBotMatch: seats.some((s) => s.isBot),
+        currentTurnIndex: room.status === 'waiting' ? 0 : safeTurnIdx,
+        currentTurnUid: nextTurnUid,
+        turnNumber: Math.max(1, Number(room.turnNumber || 1)),
+        roundNumber: Math.max(1, Number(room.roundNumber || 1)),
+        moveSeq: nextMoveSeq,
         turnStartedAt: room.status === 'waiting' ? nowMs : room.turnStartedAt || nowMs,
         lastActionText: `${actor.name} joined Room #${code}!`,
         updatedAt: nowMs,
@@ -576,18 +632,30 @@ export async function joinGameRoom(
 
       safeTxUpdate(tx, ref, patch);
 
-      const safeRoom: GameRoomDoc = {
-        ...room,
-        seats,
-        scores: nextScores,
-        status: 'playing',
-        isBotMatch: seats.some((s) => s.isBot),
-        turnStartedAt: room.status === 'waiting' ? nowMs : room.turnStartedAt || nowMs,
-        lastActionText: `${actor.name} joined Room #${code}!`,
-        updatedAt: nowMs,
-        ...(room.gameId === 'tank_battle' ? { liveTanks: nextTanks } : {}),
-        ...(room.gameId === 'racing' ? { liveRacers: nextRacers } : {}),
-      };
+      const safeRoom: GameRoomDoc = normalizeGameRoomDoc(
+        {
+          ...room,
+          seats,
+          hostUid,
+          guestUid,
+          players: playersList,
+          scores: nextScores,
+          status: 'playing',
+          phase: nextPhase,
+          isBotMatch: seats.some((s) => s.isBot),
+          currentTurnIndex: room.status === 'waiting' ? 0 : safeTurnIdx,
+          currentTurnUid: nextTurnUid,
+          turnNumber: Math.max(1, Number(room.turnNumber || 1)),
+          roundNumber: Math.max(1, Number(room.roundNumber || 1)),
+          moveSeq: nextMoveSeq,
+          turnStartedAt: room.status === 'waiting' ? nowMs : room.turnStartedAt || nowMs,
+          lastActionText: `${actor.name} joined Room #${code}!`,
+          updatedAt: nowMs,
+          ...(room.gameId === 'tank_battle' ? { liveTanks: nextTanks } : {}),
+          ...(room.gameId === 'racing' ? { liveRacers: nextRacers } : {}),
+        },
+        code
+      );
       return safeRoom;
     });
     return { ok: true, room: joinedRoom };
@@ -663,10 +731,19 @@ export async function convertRoomToBotMatch(
 
       const patch: Record<string, any> = {
         seats: nextSeats,
+        hostUid: room.hostUid || room.seats[0]?.uid || BOT_UID,
+        guestUid: BOT_UID,
+        players: nextSeats.map((s) => s.uid),
         scores: nextScores,
         status: 'playing',
+        phase: 'playing',
         isBotMatch: true,
         difficulty,
+        currentTurnIndex: 0,
+        currentTurnUid: nextSeats[0]?.uid || room.hostUid,
+        turnNumber: Math.max(1, Number(room.turnNumber || 1)),
+        roundNumber: Math.max(1, Number(room.roundNumber || 1)),
+        moveSeq: Number(room.moveSeq || 1) + 1,
         turnStartedAt: nowMs,
         lastActionText: `${botLabel} joined! Match Live.`,
         updatedAt: nowMs,
@@ -680,26 +757,29 @@ export async function convertRoomToBotMatch(
       }
 
       safeTxUpdate(tx, ref, patch);
-      return {
-        ...room,
-        ...patch,
-        ...(room.gameId === 'tank_battle'
-          ? {
-              liveTanks: {
-                ...(room.liveTanks || {}),
-                [BOT_UID]: createTankSpawn(BOT_UID, botLabel, 'P2', nowMs),
-              },
-            }
-          : {}),
-        ...(room.gameId === 'racing'
-          ? {
-              liveRacers: {
-                ...(room.liveRacers || {}),
-                [BOT_UID]: createRacerSpawn(BOT_UID, botLabel, 'P2', nowMs),
-              },
-            }
-          : {}),
-      } as GameRoomDoc;
+      return normalizeGameRoomDoc(
+        {
+          ...room,
+          ...patch,
+          ...(room.gameId === 'tank_battle'
+            ? {
+                liveTanks: {
+                  ...(room.liveTanks || {}),
+                  [BOT_UID]: createTankSpawn(BOT_UID, botLabel, 'P2', nowMs),
+                },
+              }
+            : {}),
+          ...(room.gameId === 'racing'
+            ? {
+                liveRacers: {
+                  ...(room.liveRacers || {}),
+                  [BOT_UID]: createRacerSpawn(BOT_UID, botLabel, 'P2', nowMs),
+                },
+              }
+            : {}),
+        },
+        code
+      );
     });
   } catch {
     return null;
@@ -729,50 +809,113 @@ export async function listOpenGroupRooms(gameId?: GamingGameId): Promise<GameRoo
   }
 }
 
+export function normalizeGameRoomDoc(
+  raw: Partial<GameRoomDoc>,
+  fallbackCode: string
+): GameRoomDoc {
+  const code = cleanRoomCode(raw.roomCode || fallbackCode) || fallbackCode;
+  const normalizedSeats = Array.isArray(raw.seats)
+    ? raw.seats.filter((s): s is GamingSeat => Boolean(s && typeof s.uid === 'string' && s.uid))
+    : [];
+  const hostUid = String(raw.hostUid || normalizedSeats[0]?.uid || '');
+  const guestUid = raw.guestUid ?? (normalizedSeats.length >= 2 ? normalizedSeats[1].uid : null);
+  const players =
+    Array.isArray(raw.players) && raw.players.length > 0
+      ? raw.players
+      : normalizedSeats.map((s) => s.uid);
+
+  const hasBothPlayers = normalizedSeats.length >= 2 || Boolean(raw.isBotMatch);
+  const normalizedStatus: 'waiting' | 'playing' | 'finished' =
+    raw.status === 'finished'
+      ? 'finished'
+      : hasBothPlayers || raw.status === 'playing' || raw.mode === 'open_group'
+      ? 'playing'
+      : 'waiting';
+
+  const safeTurnIndex =
+    normalizedSeats.length > 0
+      ? Math.min(normalizedSeats.length - 1, Math.max(0, Number(raw.currentTurnIndex || 0)))
+      : 0;
+
+  let resolvedTurnUid = String(raw.currentTurnUid || '');
+  if (!resolvedTurnUid || (normalizedSeats.length > 0 && !normalizedSeats.some((s) => s.uid === resolvedTurnUid))) {
+    resolvedTurnUid = normalizedSeats[safeTurnIndex]?.uid || hostUid;
+  }
+  const alignedTurnIndex =
+    normalizedSeats.length > 0
+      ? Math.max(0, normalizedSeats.findIndex((s) => s.uid === resolvedTurnUid))
+      : safeTurnIndex;
+
+  let normalizedPhase: RoomPhase;
+  if (normalizedStatus === 'finished' || raw.phase === 'finished') {
+    normalizedPhase = 'finished';
+  } else if (raw.phase === 'animating' && normalizedStatus === 'playing') {
+    normalizedPhase = 'animating';
+  } else if (normalizedStatus === 'playing') {
+    normalizedPhase = 'playing';
+  } else {
+    normalizedPhase = 'waiting';
+  }
+
+  return {
+    ...(raw as GameRoomDoc),
+    roomCode: code,
+    hostUid,
+    guestUid,
+    players,
+    seats: normalizedSeats,
+    status: normalizedStatus,
+    phase: normalizedPhase,
+    currentTurnIndex: alignedTurnIndex,
+    currentTurnUid: resolvedTurnUid,
+    turnNumber: Math.max(1, Number(raw.turnNumber || 1)),
+    roundNumber: Math.max(1, Number(raw.roundNumber || 1)),
+    moveSeq: Math.max(0, Number(raw.moveSeq || 0)),
+    scores: raw.scores && typeof raw.scores === 'object' ? raw.scores : {},
+    livePositions:
+      raw.livePositions && typeof raw.livePositions === 'object' ? raw.livePositions : {},
+    liveInput: raw.liveInput && typeof raw.liveInput === 'object' ? raw.liveInput : null,
+    lastShot: raw.lastShot && typeof raw.lastShot === 'object' ? raw.lastShot : null,
+    lastMove: raw.lastMove && typeof raw.lastMove === 'object' ? raw.lastMove : null,
+    chatMessages: Array.isArray(raw.chatMessages) ? raw.chatMessages : [],
+    reactions: Array.isArray(raw.reactions) ? raw.reactions : [],
+    liveBullets: Array.isArray(raw.liveBullets) ? raw.liveBullets.filter(Boolean) : [],
+  };
+}
+
 export function subscribeGameRoom(
   roomCode: string,
   onRoom: (room: GameRoomDoc) => void,
-  onMissingOrError?: () => void
+  onMissing?: () => void,
+  onTransientError?: (err: unknown) => void
 ): Unsubscribe {
   const code = cleanRoomCode(roomCode);
   if (!code) {
-    queueMicrotask(() => onMissingOrError?.());
+    queueMicrotask(() => onMissing?.());
     return () => {};
   }
   return onSnapshot(
     doc(db, GAME_ROOMS_COL, code),
     (snap) => {
       if (!snap.exists()) {
-        onMissingOrError?.();
+        onMissing?.();
         return;
       }
       const raw = snap.data() as Partial<GameRoomDoc> | undefined;
       if (!raw || typeof raw !== 'object') {
-        onMissingOrError?.();
         return;
       }
-      const normalizedSeats = Array.isArray(raw.seats)
-        ? raw.seats.filter((s): s is GamingSeat => Boolean(s && typeof s.uid === 'string' && s.uid))
-        : [];
-      const sanitized: GameRoomDoc = {
-        ...(raw as GameRoomDoc),
-        roomCode: cleanRoomCode(raw.roomCode || code) || code,
-        seats: normalizedSeats,
-        scores: raw.scores && typeof raw.scores === 'object' ? raw.scores : {},
-        chatMessages: Array.isArray(raw.chatMessages) ? raw.chatMessages : [],
-        reactions: Array.isArray(raw.reactions) ? raw.reactions : [],
-        liveBullets: Array.isArray(raw.liveBullets) ? raw.liveBullets.filter(Boolean) : [],
-      };
-      onRoom(sanitized);
+      onRoom(normalizeGameRoomDoc(raw, code));
     },
-    () => {
-      onMissingOrError?.();
+    (err) => {
+      // Do NOT kick players out of their room on transient tab/network errors!
+      onTransientError?.(err);
     }
   );
 }
 
 // ============================================================================
-// Atomic Turn Moves, 80ms Tank/Racer Sync, Chat, Reactions, Rematch & Credits
+// Atomic Turn Moves, 80ms Live Preview / Tank / Racer Sync, Shot Broadcast
 // ============================================================================
 
 export async function commitAtomicTurnAction(
@@ -786,20 +929,143 @@ export async function commitAtomicTurnAction(
     return await runTransaction(db, async (tx) => {
       const snap = await tx.get(ref);
       if (!snap.exists()) return null;
-      const room = snap.data() as GameRoomDoc;
+      const room = normalizeGameRoomDoc(snap.data() as GameRoomDoc, code);
       const nowMs = Date.now();
       const patch = mutator(room, nowMs);
       if (!patch) return null;
+
+      const nextStatus = patch.status ?? room.status;
+      const nextSeats = Array.isArray(patch.seats) ? patch.seats : room.seats;
+      const nextTurnIndex =
+        patch.currentTurnIndex !== undefined
+          ? Math.max(0, Math.min(Math.max(0, nextSeats.length - 1), Number(patch.currentTurnIndex)))
+          : room.currentTurnIndex;
+      const nextTurnUid =
+        patch.currentTurnUid !== undefined
+          ? patch.currentTurnUid
+          : nextSeats[nextTurnIndex]?.uid || room.currentTurnUid || room.hostUid;
+      const nextPhase: RoomPhase =
+        patch.phase !== undefined
+          ? patch.phase
+          : nextStatus === 'finished'
+          ? 'finished'
+          : nextStatus === 'playing'
+          ? 'playing'
+          : 'waiting';
+      const nextMoveSeq =
+        patch.moveSeq !== undefined
+          ? Math.max(Number(room.moveSeq || 0) + 1, Number(patch.moveSeq))
+          : Number(room.moveSeq || 0) + 1;
+
       const cleanPatch: Record<string, any> = {
         ...patch,
+        currentTurnIndex: nextTurnIndex,
+        currentTurnUid: nextTurnUid,
+        phase: nextPhase,
+        moveSeq: nextMoveSeq,
         updatedAt: nowMs,
       };
       safeTxUpdate(tx, ref, cleanPatch);
-      return { ...room, ...cleanPatch } as GameRoomDoc;
+      return normalizeGameRoomDoc({ ...room, ...cleanPatch }, code);
     });
   } catch {
     return null;
   }
+}
+
+/**
+ * Throttled live-aim / striker / piece preview write using nested merge: true
+ * so it never overwrites the opponent's data or mutates authoritative boardState / moveSeq.
+ */
+export async function syncLivePreview(params: {
+  roomCode: string;
+  uid: string;
+  liveInput?: CarromLiveInput | null;
+  livePosition?: LivePositionEntry;
+}): Promise<void> {
+  const code = cleanRoomCode(params.roomCode);
+  const cleanUid = String(params.uid || '').replace(/[^a-zA-Z0-9_\-:@]/g, '_');
+  if (!code || !cleanUid) return;
+  const ref = doc(db, GAME_ROOMS_COL, code);
+  const nowMs = Date.now();
+  const payload: Record<string, any> = {
+    updatedAt: nowMs,
+  };
+  if (params.liveInput !== undefined) {
+    payload.liveInput = params.liveInput ? { ...params.liveInput, uid: cleanUid, updatedAt: nowMs } : null;
+  }
+  if (params.livePosition) {
+    payload.livePositions = {
+      [cleanUid]: { ...params.livePosition, updatedAt: nowMs },
+    };
+  }
+  await safeSetDoc(ref, payload, { merge: true }).catch(() => {});
+}
+
+/**
+ * Broadcasts exact Carrom shot parameters immediately so BOTH clients animate
+ * the exact same elastic shot simultaneously.
+ */
+export async function broadcastCarromShot(params: {
+  roomCode: string;
+  actorUid: string;
+  shot: CarromShotBroadcast;
+}): Promise<boolean> {
+  const code = cleanRoomCode(params.roomCode);
+  if (!code || !params.shot?.shotId) return false;
+  const ref = doc(db, GAME_ROOMS_COL, code);
+  try {
+    const res = await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists()) return null;
+      const room = normalizeGameRoomDoc(snap.data() as GameRoomDoc, code);
+      if (room.status !== 'playing' || room.phase !== 'playing') return null;
+      if (room.currentTurnUid !== params.actorUid) return null;
+      const nowMs = Date.now();
+      const nextMoveSeq = Number(room.moveSeq || 0) + 1;
+      safeTxUpdate(tx, ref, {
+        phase: 'animating',
+        lastShot: { ...params.shot, shooterUid: params.actorUid, createdAt: nowMs },
+        liveInput: null,
+        moveSeq: nextMoveSeq,
+        updatedAt: nowMs,
+      });
+      return true;
+    });
+    return Boolean(res);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Safety watchdog: if a shooter disconnected mid-animation and phase stayed 'animating',
+ * gracefully restore 'playing' and pass the turn to the opponent so the room never stalls.
+ */
+export async function recoverStuckAnimatingPhase(
+  roomCode: string,
+  expectedShotId: string
+): Promise<void> {
+  await commitAtomicTurnAction(roomCode, (room, nowMs) => {
+    if (room.status !== 'playing' || room.phase !== 'animating') return null;
+    if (expectedShotId && room.lastShot?.shotId && room.lastShot.shotId !== expectedShotId) {
+      return null;
+    }
+    const nextTurnIdx = (room.currentTurnIndex + 1) % Math.max(1, room.seats.length);
+    const nextTurnUid = room.seats[nextTurnIdx]?.uid || room.hostUid;
+    const prevTurnNum = Math.max(1, Number(room.turnNumber || 1));
+    const prevRoundNum = Math.max(1, Number(room.roundNumber || 1));
+    return {
+      phase: 'playing',
+      currentTurnIndex: nextTurnIdx,
+      currentTurnUid: nextTurnUid,
+      turnNumber: prevTurnNum + 1,
+      roundNumber: nextTurnIdx === 0 ? prevRoundNum + 1 : prevRoundNum,
+      turnStartedAt: nowMs,
+      liveInput: null,
+      lastActionText: 'Shot synced — next turn ready.',
+    };
+  });
 }
 
 export async function syncTankLiveFrame(params: {
@@ -817,33 +1083,51 @@ export async function syncTankLiveFrame(params: {
   if (!code || !cleanUid || !params.tank) return;
   const ref = doc(db, GAME_ROOMS_COL, code);
   const nowMs = Date.now();
+  // Use nested maps with merge: true so Player 1's write NEVER overwrites Player 2's slot!
   const payload: Record<string, any> = {
-    [`liveTanks.${cleanUid}`]: { ...params.tank, uid: cleanUid, updatedAt: nowMs },
+    liveTanks: {
+      [cleanUid]: { ...params.tank, uid: cleanUid, updatedAt: nowMs },
+    },
+    livePositions: {
+      [cleanUid]: {
+        x: Math.round(params.tank.x),
+        y: Math.round(params.tank.y),
+        angle: Number(params.tank.angle.toFixed(3)),
+        updatedAt: nowMs,
+      },
+    },
     updatedAt: nowMs,
   };
   if (params.bullets) {
-    payload[`liveBulletsByUid.${cleanUid}`] = params.bullets.slice(-18);
+    payload.liveBulletsByUid = {
+      [cleanUid]: params.bullets.slice(-18),
+    };
   }
   if (params.hits) {
-    payload[`liveHitsByUid.${cleanUid}`] = params.hits.slice(-16);
+    payload.liveHitsByUid = {
+      [cleanUid]: params.hits.slice(-16),
+    };
   }
   if (params.boardPatch) {
-    Object.entries(params.boardPatch).forEach(([k, v]) => {
-      payload[`boardState.${k}`] = v;
-    });
+    payload.boardState = params.boardPatch;
   }
   if (params.scoresPatch) {
+    const cleanScores: Record<string, number> = {};
     Object.entries(params.scoresPatch).forEach(([uid, pts]) => {
       const safeUid = String(uid || '').replace(/[^a-zA-Z0-9_\-:@]/g, '_');
-      if (safeUid) payload[`scores.${safeUid}`] = pts;
+      if (safeUid) cleanScores[safeUid] = pts;
     });
+    if (Object.keys(cleanScores).length > 0) {
+      payload.scores = cleanScores;
+    }
   }
   if (params.winnerUid) {
     payload.winnerUid = params.winnerUid;
     payload.status = 'finished';
+    payload.phase = 'finished';
     payload.lastActionText = `${params.tank.name} won Tank Battle!`;
   }
-  await safeUpdateDoc(ref, payload).catch(() => {});
+  await safeSetDoc(ref, payload, { merge: true }).catch(() => {});
 }
 
 export async function syncRacingLiveFrame(params: {
@@ -857,32 +1141,47 @@ export async function syncRacingLiveFrame(params: {
   if (!code || !cleanUid || !params.racer) return;
   const ref = doc(db, GAME_ROOMS_COL, code);
   const nowMs = Date.now();
+  const xCoord = Number.isFinite(params.racer.x)
+    ? params.racer.x!
+    : Math.round(400 + (params.racer.laneX || 0) * 228);
   const payload: Record<string, any> = {
-    [`liveRacers.${cleanUid}`]: {
-      ...params.racer,
-      uid: cleanUid,
-      x: Number.isFinite(params.racer.x)
-        ? params.racer.x
-        : Math.round(400 + (params.racer.laneX || 0) * 228),
-      lane: Number.isFinite(params.racer.lane)
-        ? params.racer.lane
-        : params.racer.laneX < -0.25
-        ? 0
-        : params.racer.laneX > 0.25
-        ? 2
-        : 1,
-      lap: Number(params.racer.lap || 1),
-      updatedAt: nowMs,
+    liveRacers: {
+      [cleanUid]: {
+        ...params.racer,
+        uid: cleanUid,
+        x: xCoord,
+        lane: Number.isFinite(params.racer.lane)
+          ? params.racer.lane
+          : params.racer.laneX < -0.25
+          ? 0
+          : params.racer.laneX > 0.25
+          ? 2
+          : 1,
+        lap: Number(params.racer.lap || 1),
+        updatedAt: nowMs,
+      },
     },
-    [`scores.${cleanUid}`]: Math.round(params.racer.distance),
+    livePositions: {
+      [cleanUid]: {
+        x: xCoord,
+        laneX: Number(params.racer.laneX.toFixed(3)),
+        distance: Math.round(params.racer.distance),
+        speed: Math.round(params.racer.speed),
+        updatedAt: nowMs,
+      },
+    },
+    scores: {
+      [cleanUid]: Math.round(params.racer.distance),
+    },
     updatedAt: nowMs,
   };
   if (params.winnerUid) {
     payload.winnerUid = params.winnerUid;
     payload.status = 'finished';
+    payload.phase = 'finished';
     payload.lastActionText = `${params.racer.name} crossed the Finish Line first!`;
   }
-  await safeUpdateDoc(ref, payload).catch(() => {});
+  await safeSetDoc(ref, payload, { merge: true }).catch(() => {});
 }
 
 export async function rematchGameRoom(roomCode: string): Promise<GameRoomDoc | null> {
@@ -893,18 +1192,28 @@ export async function rematchGameRoom(roomCode: string): Promise<GameRoomDoc | n
     return await runTransaction(db, async (tx) => {
       const snap = await tx.get(ref);
       if (!snap.exists()) return null;
-      const room = snap.data() as GameRoomDoc;
+      const room = normalizeGameRoomDoc(snap.data() as GameRoomDoc, code);
       const nowMs = Date.now();
       const resetScores: Record<string, number> = {};
       room.seats.forEach((s) => {
         resetScores[s.uid] = 0;
       });
+      const firstUid = room.seats[0]?.uid || room.hostUid;
       const patch: Partial<GameRoomDoc> = {
         status: 'playing',
+        phase: 'playing',
         currentTurnIndex: 0,
+        currentTurnUid: firstUid,
+        turnNumber: 1,
+        roundNumber: 1,
+        moveSeq: Number(room.moveSeq || 0) + 1,
         turnStartedAt: nowMs,
         diceValue: null,
         boardState: buildInitialBoardState(room.gameId),
+        livePositions: {},
+        liveInput: null,
+        lastShot: null,
+        lastMove: null,
         scores: resetScores,
         winnerUid: null,
         isDraw: false,
@@ -929,7 +1238,7 @@ export async function rematchGameRoom(roomCode: string): Promise<GameRoomDoc | n
         patch.liveRacers = nextRacers;
       }
       safeTxUpdate(tx, ref, patch as Record<string, any>);
-      return { ...room, ...patch } as GameRoomDoc;
+      return normalizeGameRoomDoc({ ...room, ...patch }, code);
     });
   } catch {
     return null;

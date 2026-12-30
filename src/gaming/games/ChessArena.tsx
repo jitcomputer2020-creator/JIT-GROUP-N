@@ -40,12 +40,16 @@ export const ChessArena: React.FC<ChessArenaProps> = ({
 
   const myColor: 'white' | 'black' = room.seats[0]?.uid === actor.uid ? 'white' : 'black';
   const activeSeat = room.seats[room.currentTurnIndex];
+  const roomPhase = room.phase || (room.status === 'playing' ? 'playing' : 'waiting');
+  const canAct = isMyTurn && room.status === 'playing' && roomPhase === 'playing';
+  const roundNum = Math.max(1, Number(room.roundNumber || 1));
+  const turnNum = Math.max(1, Number(room.turnNumber || 1));
   const [selected, setSelected] = useState<[number, number] | null>(null);
 
   const legalTargets = useMemo(() => {
-    if (!selected || !isMyTurn || room.status !== 'playing') return [];
+    if (!selected || !canAct) return [];
     return getLegalMovesForSquare(board, selected[0], selected[1], myColor);
-  }, [board, selected, isMyTurn, myColor, room.status]);
+  }, [board, selected, canAct, myColor]);
 
   useEffect(() => {
     setSelected(null);
@@ -69,7 +73,7 @@ export const ChessArena: React.FC<ChessArenaProps> = ({
   }, [room.status, room.winnerUid, room.isDraw, room.lastActionText, actor.uid, onMatchFinish]);
 
   const handleSquareClick = async (r: number, c: number) => {
-    if (!isMyTurn || room.status !== 'playing') return;
+    if (!canAct) return;
     if (selected) {
       const targetMove = legalTargets.find((m) => m.to[0] === r && m.to[1] === c);
       if (targetMove) {
@@ -94,26 +98,42 @@ export const ChessArena: React.FC<ChessArenaProps> = ({
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 rounded-2xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700">
-        <div className="flex items-center gap-2 text-xs font-bold text-slate-900 dark:text-white">
-          <Crown className="w-4 h-4 text-amber-500" />
+        <div className="flex items-center gap-2 text-xs font-bold text-slate-900 dark:text-white flex-wrap">
+          <Crown className="w-4 h-4 text-amber-500 shrink-0" />
+          {room.status !== 'finished' && (
+            <span
+              className={`px-2 py-0.5 rounded-lg text-[10px] font-black uppercase tracking-wider ${
+                canAct
+                  ? 'bg-emerald-500 text-white'
+                  : 'bg-amber-500/20 text-amber-700 dark:text-amber-300'
+              }`}
+            >
+              {canAct ? 'Your Turn' : "Opponent's Turn"}
+            </span>
+          )}
           <span>
             {room.status === 'finished'
               ? room.lastActionText
-              : isMyTurn
-              ? `Your Turn (${myColor === 'white' ? 'White' : 'Black'})${chessStatus === 'check' ? ' — CHECK!' : ''}`
-              : `${activeSeat?.name || 'Opponent'}'s Turn (${activeSeat?.isBot ? 'AI moving in 1s...' : `${turnSecondsLeft}s`})`}
+              : canAct
+              ? `(${myColor === 'white' ? 'White' : 'Black'})${chessStatus === 'check' ? ' — CHECK!' : ''}`
+              : `${activeSeat?.name || 'Opponent'} (${activeSeat?.isBot ? 'AI moving in 1s...' : `${turnSecondsLeft}s`})`}
           </span>
         </div>
 
-        {room.status === 'playing' && !activeSeat?.isBot && (
-          <span
-            className={`text-xs font-mono font-black tabular-nums ${
-              turnSecondsLeft <= 4 ? 'text-rose-600' : 'text-blue-600 dark:text-blue-400'
-            }`}
-          >
-            {turnSecondsLeft}s
+        <div className="flex items-center gap-2">
+          <span className="text-[11px] font-mono font-bold text-slate-500 dark:text-slate-400">
+            R{roundNum} · T{turnNum}
           </span>
-        )}
+          {room.status === 'playing' && !activeSeat?.isBot && (
+            <span
+              className={`text-xs font-mono font-black tabular-nums ${
+                turnSecondsLeft <= 4 ? 'text-rose-600' : 'text-blue-600 dark:text-blue-400'
+              }`}
+            >
+              {turnSecondsLeft}s
+            </span>
+          )}
+        </div>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-[1fr_250px] gap-4 items-start">

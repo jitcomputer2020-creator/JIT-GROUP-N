@@ -239,6 +239,7 @@ export const RacingArena: React.FC<RacingArenaProps> = ({
     room.liveRacers?.[BOT_UID] || createRacerSpawn(BOT_UID, room.seats[1]?.name || 'JIT AI Rival', 'P2')
   );
   const remoteRacersRef = useRef<Record<string, RacingRacerState>>(room.liveRacers || {});
+  const smoothedRemoteRacersRef = useRef<Record<string, RacingRacerState>>({});
 
   const controlsRef = useRef<{ left: boolean; right: boolean; boost: boolean }>({
     left: false,
@@ -278,7 +279,15 @@ export const RacingArena: React.FC<RacingArenaProps> = ({
   }, [trackSeed, actor.uid, actor.name, myRole]);
 
   useEffect(() => {
-    if (room.liveRacers) remoteRacersRef.current = room.liveRacers;
+    if (room.liveRacers) {
+      remoteRacersRef.current = room.liveRacers;
+      Object.entries(room.liveRacers).forEach(([uid, r]) => {
+        if (!r || uid === actor.uid) return;
+        if (!smoothedRemoteRacersRef.current[uid]) {
+          smoothedRemoteRacersRef.current[uid] = { ...r };
+        }
+      });
+    }
     if (room.status === 'finished' && room.winnerUid && !finishReportedRef.current) {
       finishReportedRef.current = true;
       const won = room.winnerUid === actor.uid;
@@ -741,10 +750,27 @@ export const RacingArena: React.FC<RacingArenaProps> = ({
           .filter((p) => p.life > 0);
       }
 
+      // Smooth 60fps interpolation for remote racers between Firestore snapshots
+      const lerpAlpha = Math.min(1, dt * 10);
       const racersMap: Record<string, RacingRacerState> = {
-        ...remoteRacersRef.current,
         [actor.uid]: me,
       };
+      Object.entries(remoteRacersRef.current).forEach(([uid, target]) => {
+        if (!target || uid === actor.uid) return;
+        if (isHost && liveRoom.isBotMatch && uid === BOT_UID) return;
+        const prev = smoothedRemoteRacersRef.current[uid];
+        if (!prev || Math.abs(target.distance - prev.distance) > 350) {
+          smoothedRemoteRacersRef.current[uid] = { ...target };
+        } else {
+          smoothedRemoteRacersRef.current[uid] = {
+            ...target,
+            distance: prev.distance + (target.distance - prev.distance) * lerpAlpha,
+            laneX: prev.laneX + (target.laneX - prev.laneX) * lerpAlpha,
+            speed: prev.speed + (target.speed - prev.speed) * lerpAlpha,
+          };
+        }
+        racersMap[uid] = smoothedRemoteRacersRef.current[uid];
+      });
       if (isHost && liveRoom.isBotMatch) {
         racersMap[BOT_UID] = botRacerRef.current;
       }

@@ -220,18 +220,61 @@ export interface RoomReactionEntry {
   createdAt: number;
 }
 
+export interface CarromLiveInput {
+  uid: string;
+  strikerX: number;
+  strikerY: number;
+  aimX?: number | null;
+  aimY?: number | null;
+  angle?: number | null;
+  power?: number | null;
+  isDragging?: boolean;
+  updatedAt: number;
+}
+
+export interface CarromShotBroadcast {
+  shotId: string;
+  shooterUid: string;
+  strikerX: number;
+  strikerY: number;
+  vx: number;
+  vy: number;
+  angle: number;
+  power: number;
+  createdAt: number;
+}
+
+export interface LivePositionEntry {
+  x: number;
+  y?: number;
+  angle?: number;
+  laneX?: number;
+  distance?: number;
+  speed?: number;
+  updatedAt: number;
+}
+
+export type RoomPhase = 'waiting' | 'playing' | 'animating' | 'finished';
+
 export interface GameRoomDoc {
   roomCode: string;
   gameId: GamingGameId;
   mode: GamingMode;
   status: 'waiting' | 'playing' | 'finished';
+  phase?: RoomPhase;
   hostUid: string;
+  guestUid?: string | null;
+  players?: string[];
   seats: GamingSeat[];
   maxSeats: number;
   isOpenGroup: boolean;
   isBotMatch: boolean;
   difficulty: GamingDifficulty;
   currentTurnIndex: number;
+  currentTurnUid?: string;
+  turnNumber?: number;
+  roundNumber?: number;
+  moveSeq?: number;
   turnStartedAt: number;
   diceValue: number | null;
   boardState: any;
@@ -240,6 +283,10 @@ export interface GameRoomDoc {
   liveBulletsByUid?: Record<string, TankLiveBullet[]>;
   liveHitsByUid?: Record<string, TankLiveHitEvent[]>;
   liveRacers?: Record<string, RacingRacerState>;
+  livePositions?: Record<string, LivePositionEntry>;
+  liveInput?: CarromLiveInput | null;
+  lastShot?: CarromShotBroadcast | null;
+  lastMove?: Record<string, any> | null;
   scores: Record<string, number>;
   winnerUid: string | null;
   isDraw: boolean;

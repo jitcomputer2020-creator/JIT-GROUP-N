@@ -83,7 +83,7 @@ export const QuizBattleArena: React.FC<QuizBattleArenaProps> = ({
           <span>
             {room.status === 'finished'
               ? 'Quiz Battle Complete!'
-              : `Question ${Math.min(questions.length, qIndex + 1)} of ${questions.length}${
+              : `Round ${Math.min(questions.length, qIndex + 1)} / ${questions.length}${
                   currQ?.category ? ` · ${currQ.category}` : ''
                 }`}
           </span>

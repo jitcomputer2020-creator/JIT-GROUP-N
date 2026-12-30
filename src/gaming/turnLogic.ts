@@ -37,6 +37,24 @@ function getLudoSeatSlotForTurnIndex(room: GameRoomDoc, turnIdx: number): 0 | 1 
   return ((turnIdx % 4) as 0 | 1 | 2 | 3);
 }
 
+function advanceTurnMeta(room: GameRoomDoc, keepCurrentTurn: boolean) {
+  const count = Math.max(1, room.seats.length);
+  const curIdx = Math.min(count - 1, Math.max(0, room.currentTurnIndex));
+  const nextTurnIndex = keepCurrentTurn ? curIdx : (curIdx + 1) % count;
+  const nextTurnUid = room.seats[nextTurnIndex]?.uid || room.hostUid;
+  const prevTurnNumber = Math.max(1, Number(room.turnNumber || 1));
+  const prevRoundNumber = Math.max(1, Number(room.roundNumber || 1));
+  const turnNumber = prevTurnNumber + 1;
+  const roundNumber =
+    !keepCurrentTurn && nextTurnIndex === 0 ? prevRoundNumber + 1 : prevRoundNumber;
+  return {
+    currentTurnIndex: nextTurnIndex,
+    currentTurnUid: nextTurnUid,
+    turnNumber,
+    roundNumber,
+  };
+}
+
 // ============================================================================
 // 1. LUDO ATOMIC ACTIONS
 // ============================================================================
@@ -59,10 +77,12 @@ export async function rollLudoDiceForRoom(roomCode: string, actorUid: string): P
     if (sixes >= 3) {
       const msg = `${seat.name} rolled three 6s — turn passed!`;
       return {
-        currentTurnIndex: nextTurnIdx,
+        ...advanceTurnMeta(room, false),
+        phase: 'playing',
         turnStartedAt: nowMs,
         diceValue: roll,
         lastActionText: msg,
+        lastMove: { type: 'roll_skip', uid: actorUid, roll, ts: nowMs },
         boardState: {
           ...bs,
           tokens: writeLudoTokensMap(tokens),
@@ -78,10 +98,12 @@ export async function rollLudoDiceForRoom(roomCode: string, actorUid: string): P
     if (legal.length === 0) {
       const msg = `${seat.name} rolled ${roll} (no legal move).`;
       return {
-        currentTurnIndex: nextTurnIdx,
+        ...advanceTurnMeta(room, false),
+        phase: 'playing',
         turnStartedAt: nowMs,
         diceValue: roll,
         lastActionText: msg,
+        lastMove: { type: 'roll_pass', uid: actorUid, roll, ts: nowMs },
         boardState: {
           ...bs,
           tokens: writeLudoTokensMap(tokens),
@@ -209,16 +231,16 @@ function applyLudoMovePatch(
   }
 
   const bonusRoll = roll === 6 || Boolean(capturedColor) || nextPos === 56;
-  const nextTurnIndex = bonusRoll
-    ? room.currentTurnIndex
-    : (room.currentTurnIndex + 1) % Math.max(1, room.seats.length);
+  const turnMeta = advanceTurnMeta(room, bonusRoll);
 
   return {
-    currentTurnIndex: nextTurnIndex,
+    ...turnMeta,
+    phase: 'playing',
     turnStartedAt: nowMs,
     diceValue: roll,
     scores: nextScores,
     lastActionText: bonusRoll ? `${moveMsg} (Bonus roll!)` : moveMsg,
+    lastMove: { type: 'move', uid: actorUid, tokenIdx, roll, nextPos, bonusRoll, ts: nowMs },
     boardState: {
       ...bs,
       tokens: writeLudoTokensMap(tokens),
@@ -263,10 +285,12 @@ export async function executeLudoBotOrAutoTurn(room: GameRoomDoc): Promise<void>
     if (sixes >= 3) {
       const msg = `${seat.name} rolled three 6s — turn skipped.`;
       return {
-        currentTurnIndex: nextTurnIdx,
+        ...advanceTurnMeta(live, false),
+        phase: 'playing',
         turnStartedAt: nowMs,
         diceValue: roll,
         lastActionText: msg,
+        lastMove: { type: 'roll_skip', uid: seat.uid, roll, ts: nowMs },
         boardState: {
           ...bs,
           tokens: writeLudoTokensMap(tokens),
@@ -282,10 +306,12 @@ export async function executeLudoBotOrAutoTurn(room: GameRoomDoc): Promise<void>
     if (tokenChoice === null) {
       const msg = `${seat.name} rolled ${roll} (no legal move).`;
       return {
-        currentTurnIndex: nextTurnIdx,
+        ...advanceTurnMeta(live, false),
+        phase: 'playing',
         turnStartedAt: nowMs,
         diceValue: roll,
         lastActionText: msg,
+        lastMove: { type: 'roll_pass', uid: seat.uid, roll, ts: nowMs },
         boardState: {
           ...bs,
           tokens: writeLudoTokensMap(tokens),
@@ -342,21 +368,26 @@ export async function moveChessPieceForRoom(
     const isFinished = nextStatus === 'checkmate' || nextStatus === 'stalemate';
     const nextTurnIdx = (room.currentTurnIndex + 1) % Math.max(1, room.seats.length);
 
+    const turnMeta = advanceTurnMeta(room, false);
+    const moveRecord = { from, to, piece: chosen.piece, captured: chosen.captured || null };
+
     return {
       ...(isFinished
         ? {
             status: 'finished' as const,
+            phase: 'finished' as const,
             winnerUid: nextStatus === 'checkmate' ? actorUid : null,
             isDraw: nextStatus === 'stalemate',
           }
-        : { currentTurnIndex: nextTurnIdx }),
+        : { ...turnMeta, phase: 'playing' as const }),
       turnStartedAt: nowMs,
       lastActionText: notation,
+      lastMove: moveRecord,
       boardState: {
         cells: chessMatrixToCells(nextBoard),
         turn: nextColor,
         status: nextStatus,
-        lastMove: { from, to, piece: chosen.piece, captured: chosen.captured || null },
+        lastMove: moveRecord,
         captured: nextCaptured,
         log: [notation, ...prevLog.slice(0, 6)],
       },
@@ -409,26 +440,31 @@ export async function executeChessBotOrAutoTurn(room: GameRoomDoc): Promise<void
     const isFinished = nextStatus === 'checkmate' || nextStatus === 'stalemate';
     const nextTurnIdx = (live.currentTurnIndex + 1) % Math.max(1, live.seats.length);
 
+    const turnMeta = advanceTurnMeta(live, false);
+    const moveRecord = {
+      from: picked.from,
+      to: picked.to,
+      piece: picked.piece,
+      captured: picked.captured || null,
+    };
+
     return {
       ...(isFinished
         ? {
             status: 'finished' as const,
+            phase: 'finished' as const,
             winnerUid: nextStatus === 'checkmate' ? seat.uid : null,
             isDraw: nextStatus === 'stalemate',
           }
-        : { currentTurnIndex: nextTurnIdx }),
+        : { ...turnMeta, phase: 'playing' as const }),
       turnStartedAt: nowMs,
       lastActionText: notation,
+      lastMove: moveRecord,
       boardState: {
         cells: chessMatrixToCells(nextBoard),
         turn: nextColor,
         status: nextStatus,
-        lastMove: {
-          from: picked.from,
-          to: picked.to,
-          piece: picked.piece,
-          captured: picked.captured || null,
-        },
+        lastMove: moveRecord,
         captured: nextCaptured,
         log: [notation, ...prevLog.slice(0, 6)],
       },
@@ -443,6 +479,7 @@ export async function executeChessBotOrAutoTurn(room: GameRoomDoc): Promise<void
 export async function commitCarromShotResult(params: {
   roomCode: string;
   actorUid: string;
+  shotId?: string;
   nextCoins: Array<{
     id: string;
     x: number;
@@ -461,10 +498,15 @@ export async function commitCarromShotResult(params: {
 }): Promise<void> {
   await commitAtomicTurnAction(params.roomCode, (room, nowMs) => {
     if (room.status !== 'playing') return null;
-    const seat = room.seats[room.currentTurnIndex];
+    const seat = room.seats.find((s) => s.uid === room.currentTurnUid) || room.seats[room.currentTurnIndex];
     if (!seat || seat.uid !== params.actorUid) return null;
 
     const bs = room.boardState || {};
+    // Idempotency guard: ignore duplicate commits for the same shotId
+    if (params.shotId && bs.lastShotId === params.shotId) {
+      return null;
+    }
+
     const nextScores = { ...(room.scores || {}) };
     const prevPts = Number(nextScores[params.actorUid] || 0);
     let totalGain = params.pointsAdded - (params.foul ? 5 : 0);
@@ -474,7 +516,7 @@ export async function commitCarromShotResult(params: {
 
     if (params.queenPocketedNow && !queenHolder) {
       queenPendingUid = params.actorUid;
-      if (params.pocketedThisShot > 0) {
+      if (params.pocketedThisShot > 0 && !params.foul) {
         queenHolder = params.actorUid;
         queenPendingUid = '';
         totalGain += 30;
@@ -516,23 +558,34 @@ export async function commitCarromShotResult(params: {
       }
     }
 
-    const keepTurn = params.pocketedThisShot > 0 && !params.foul;
-    const nextTurnIdx = keepTurn
-      ? room.currentTurnIndex
-      : (room.currentTurnIndex + 1) % Math.max(1, room.seats.length);
+    // Bonus / cover turn if active player pocketed a coin OR cleanly pocketed the Queen (no foul)
+    const keepTurn = (params.pocketedThisShot > 0 || (params.queenPocketedNow && !queenHolder)) && !params.foul;
+    const turnMeta = advanceTurnMeta(room, keepTurn);
     const prevLog: string[] = Array.isArray(bs.log) ? bs.log : [];
 
     return {
       ...(isFinished
-        ? { status: 'finished' as const, winnerUid, isDraw }
-        : { currentTurnIndex: nextTurnIdx }),
+        ? { status: 'finished' as const, phase: 'finished' as const, winnerUid, isDraw }
+        : { ...turnMeta, phase: 'playing' as const }),
       scores: nextScores,
       turnStartedAt: nowMs,
+      liveInput: null,
+      lastMove: {
+        type: 'carrom_shot',
+        uid: params.actorUid,
+        shotId: params.shotId || '',
+        pocketedThisShot: params.pocketedThisShot,
+        queenPocketedNow: params.queenPocketedNow,
+        foul: params.foul,
+        keepTurn,
+        ts: nowMs,
+      },
       lastActionText: params.actionLog,
       boardState: {
         coins: params.nextCoins,
         queenHolder,
         queenPendingUid,
+        lastShotId: params.shotId || '',
         log: [params.actionLog, ...prevLog.slice(0, 5)],
       },
     };
@@ -575,26 +628,32 @@ export async function executeCarromBotOrAutoTurn(room: GameRoomDoc): Promise<voi
           const sorted = [...live.seats].sort((a, b) => (nextScores[b.uid] || 0) - (nextScores[a.uid] || 0));
           return {
             status: 'finished',
+            phase: 'finished',
             winnerUid: sorted[0]?.uid || seat.uid,
             scores: nextScores,
             turnStartedAt: nowMs,
+            liveInput: null,
             lastActionText: msg,
             boardState: { ...bs, coins, log: [msg, ...prevLog.slice(0, 5)] },
           };
         }
         // Keep bot turn briefly (next watchdog fires in 1s)
         return {
-          currentTurnIndex: live.currentTurnIndex,
+          ...advanceTurnMeta(live, true),
+          phase: 'playing',
           scores: nextScores,
           turnStartedAt: nowMs,
+          liveInput: null,
           lastActionText: msg,
           boardState: { ...bs, coins, log: [msg, ...prevLog.slice(0, 5)] },
         };
       }
       const missMsg = `${seat.name} took a shot — your turn!`;
       return {
-        currentTurnIndex: nextTurnIdx,
+        ...advanceTurnMeta(live, false),
+        phase: 'playing',
         turnStartedAt: nowMs,
+        liveInput: null,
         lastActionText: missMsg,
         boardState: { ...bs, coins, log: [missMsg, ...prevLog.slice(0, 5)] },
       };
@@ -603,8 +662,10 @@ export async function executeCarromBotOrAutoTurn(room: GameRoomDoc): Promise<voi
     // Human timeout auto-pass
     const timeoutMsg = `${seat.name} timed out (12s) — turn passed.`;
     return {
-      currentTurnIndex: nextTurnIdx,
+      ...advanceTurnMeta(live, false),
+      phase: 'playing',
       turnStartedAt: nowMs,
+      liveInput: null,
       lastActionText: timeoutMsg,
       boardState: { ...bs, coins, log: [timeoutMsg, ...prevLog.slice(0, 5)] },
     };
@@ -678,6 +739,10 @@ export async function submitQuizAnswerForRoom(
 
     return {
       currentTurnIndex: 0,
+      currentTurnUid: room.seats[0]?.uid || room.hostUid,
+      turnNumber: Math.max(1, Number(room.turnNumber || 1)) + 1,
+      roundNumber: nextIdx + 1,
+      phase: 'playing',
       scores: nextScores,
       turnStartedAt: nowMs,
       lastActionText: `Question ${nextIdx + 1} of ${questions.length}`,
@@ -742,6 +807,10 @@ export async function executeQuizBotOrAutoTurn(room: GameRoomDoc): Promise<void>
 
     return {
       currentTurnIndex: 0,
+      currentTurnUid: live.seats[0]?.uid || live.hostUid,
+      turnNumber: Math.max(1, Number(live.turnNumber || 1)) + 1,
+      roundNumber: nextIdx + 1,
+      phase: 'playing',
       turnStartedAt: nowMs,
       lastActionText: `Time's up! Question ${nextIdx + 1}`,
       boardState: { ...liveBs, answersByQ, index: nextIdx, questionStartedAt: nowMs },
